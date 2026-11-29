@@ -9,6 +9,9 @@ ConditionPathExists=/etc/fleet/fleet.toml
 Type=simple
 User=fleet
 Group=agents
+# the machine's outbound proxy for the calls to api.github.com, if it has one (KEY=VALUE lines,
+# the same values /etc/fleet/proxy.sh exports to the rounds); urllib takes https_proxy from the environment
+EnvironmentFile=-/etc/fleet/proxy.env
 ExecStart=/usr/local/bin/fleet-tokend --file /etc/fleet/fleet.toml --socket /run/fleet/token.sock --keys /var/lib/fleet/apps
 Restart=on-failure
 RestartSec=5

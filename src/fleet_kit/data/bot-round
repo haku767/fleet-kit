@@ -75,6 +75,10 @@ HOME=$(getent passwd "$me" | cut -d: -f6)
 export HOME USER=$me LOGNAME=$me
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/lib/qt6/bin:/usr/local/bin:/usr/bin"   # qt6: qmllint, not Qt 5's
 unset WAYLAND_DISPLAY DISPLAY SSH_AUTH_SOCK
+# the machine's way out, if it has one: a proxy with an allowlist that gh, git, curl, uv, cargo,
+# npm and Claude Code take from the usual variables (/etc/fleet/proxy.sh, written by the machine's
+# configuration, exports them); a machine without the file goes out directly
+[ -r /etc/fleet/proxy.sh ] && . /etc/fleet/proxy.sh
 # the notes a round leaves (not signed in, stuck, an untrusted ready) go to this machine's guard;
 # a fleet without a guard gets the issue comment and the label, no note
 work=$HOME/work log=$HOME/log inbox=${guard:+$agents_dir/inbox/$guard}
