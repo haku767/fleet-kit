@@ -141,7 +141,7 @@ def setup(app=None):
     git = lambda *a: subprocess.run(["git", "config", "--global", *a], check=True, cwd=str(Path.home()))
     git("user.name", f"{slug}[bot]")
     git("user.email", f"{bot_id}+{slug}[bot]@users.noreply.github.com")
-    subprocess.run(["git", "config", "--global", "--unset-all", "credential.https://github.com.helper"])
+    subprocess.run(["git", "config", "--global", "--unset-all", "credential.https://github.com.helper"], cwd=str(Path.home()))
     git("--add", "credential.https://github.com.helper", "")
     git("--add", "credential.https://github.com.helper", f"!/usr/local/bin/fleet-token git-credential{flag}")
     gh = Path.home() / ".local/bin/gh"
