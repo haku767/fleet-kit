@@ -370,7 +370,7 @@ function machine(m) {
   const disks = Object.entries(m.disks || {}).map(([d, v]) => `<tr><td class="n">${esc(d)}</td><td>${v.free_gb} GB free of ${v.size_gb}</td></tr>`).join("");
   const g = m.gpu || {}, hasGpu = Object.keys(g).length > 0;
   return `<div class="card"><h3>${esc(m.name)} <small>up ${m.uptime_h} h · load ${(m.load||[]).join(" ")}</small></h3>
-    <table>${disks}${hasGpu ? `<tr><td class="n">GPU</td><td>${g.util_pct ?? "?"} % · ${g.mem_used_mb ?? "?"} / ${g.mem_total_mb ?? "?"} MB${g.lock ? tag("lock: " + g.lock, "amber") : ""}</td></tr>` : ""}</table></div>`;
+    <table>${disks}${hasGpu ? `<tr><td class="n">GPU</td><td>${g.util_pct ?? "?"} % · ${g.mem_used_mb ?? "?"} / ${g.mem_total_mb ?? "?"} MB${g.temp_c != null ? ` · ${g.temp_c} °C` : ""}${g.power_w != null ? ` · ${g.power_w} W` : ""}${g.lock ? tag("lock: " + g.lock, "amber") : ""}</td></tr>` : ""}</table></div>`;
 }
 const guardsLine = d => d.guards.map(x => x.error ? `${esc(x.host)} ${tag("no report", "red")}` :
   `${esc(x.host)} ${tag(x.findings.length ? x.findings.length + " open" : "clean", x.findings.some(f => f.startsWith("CRIT")) ? "red" : x.findings.length ? "amber" : "green")}`).join(" ");
