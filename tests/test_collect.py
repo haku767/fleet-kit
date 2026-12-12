@@ -406,6 +406,32 @@ class CollectTests(unittest.TestCase):
         self.assertEqual(cli.main(["collect", str(toml), "--machine", "nowhere"]), 1)
 
 
+    def test_gpu_values_from_nvidia_smi(self):
+        import dataclasses
+        cfg = dataclasses.replace(self.cfg, gpu=True)
+        def card(line):
+            return collect.Collector(cfg, lambda cmd, timeout=60, env=None: (line, None) if cmd[0] == "nvidia-smi" else (None, "x")).machine()["gpu"]
+        self.assertEqual(card("37, 5120, 16311, 54.4, 88.26\n"),
+                         {"lock": None, "util_pct": 37, "mem_used_mb": 5120, "mem_total_mb": 16311, "temp_c": 54, "power_w": 88.3})
+        # a value the driver does not have leaves its key out, the others stay
+        self.assertEqual(card("0, 384, 8151, 26, [N/A]\n"), {"lock": None, "util_pct": 0, "mem_used_mb": 384, "mem_total_mb": 8151, "temp_c": 26})
+        self.assertEqual(card(""), {"lock": None})
+        self.assertEqual(collect.Collector(cfg, lambda cmd, timeout=60, env=None: (None, "not found")).machine()["gpu"], {"lock": None})
+
+    def test_guard_facts_beside_the_report(self):
+        c = collect.Collector(self.cfg, self.run)
+        self.assertNotIn("facts", c.report("box"))
+        ff = self.agents / "reports" / "box" / "facts.json"
+        ff.write_text(json.dumps({"os": {"rebuild_due": True, "failed_units": []}}))
+        r = c.report("box")
+        self.assertEqual(r["facts"], {"os": {"rebuild_due": True, "failed_units": []}})
+        self.assertEqual(r["facts_age_min"], 0)
+        self.assertEqual(r["findings"], ["WARN something", "CRIT bad thing"])
+        for bad in ("not json", "[1, 2]", json.dumps({"x": "y" * collect.FACTS_MAX})):   # broken, not an object, too large
+            ff.write_text(bad)
+            self.assertNotIn("facts", c.report("box"))
+
+
 class CheckPageTests(unittest.TestCase):
     def check(self, extra):
         text = MINIMAL.read_text() + "\n" + extra

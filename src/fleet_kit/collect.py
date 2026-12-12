@@ -3,8 +3,10 @@
 Runs on the bots machine as its guard from `fleet-collect.timer` (`fleet apply page`), writes
 `<agents_dir>/fleet/fleet.json`, world-readable, next to the page. Read-only: GitHub through the
 guard's App (`gh`, the token from `fleet-token`), the rounds' status files in `<agents_dir>/status`,
-the timers through `systemctl`, the guards' reports in `<agents_dir>/reports/<machine>/latest.txt`,
-the disks and the GPU. What it cannot read as the guard (an inbox, a bot's credentials) the rounds
+the timers through `systemctl`, the guards' reports in `<agents_dir>/reports/<machine>/latest.txt`
+(and `facts.json` beside it, when a guard's check writes one: an object passed through as
+`guards[].facts`), the disks and the GPU (`nvidia-smi`: `util_pct`, `mem_used_mb`, `mem_total_mb`,
+`temp_c`, `power_w` beside `lock`). What it cannot read as the guard (an inbox, a bot's credentials) the rounds
 write into their status files themselves (`inbox`, `signed_in`). A repository under another owner
 is read through a second App of the guard's (`[guards.<g>] apps`, `fleet-token --app`). A project
 the App is not installed on shows an error instead of data.
@@ -44,6 +46,10 @@ from . import sets as setmod
 from .render import Fleet
 
 HISTORY_DAYS = 30
+# nvidia-smi's query fields, the key each gets in machine.gpu, and its decimals (0: an integer)
+GPU_FIELDS = (("utilization.gpu", "util_pct", 0), ("memory.used", "mem_used_mb", 0), ("memory.total", "mem_total_mb", 0),
+              ("temperature.gpu", "temp_c", 0), ("power.draw", "power_w", 1))
+FACTS_MAX = 64 * 1024   # a guard's facts.json larger than this is left out (it is another account's file, on a served page)
 TOTALS_MIN = 60    # the all-time counts (search API) are asked again after this many minutes at the latest
 WORKERS = 4        # gh processes at a time (GitHub's secondary limits frown on many more)
 DONE = {"built", "fix-pushed", "reviewed"}   # a round that produced something (the page's green outcomes)
@@ -368,8 +374,19 @@ class Collector:
             age = round((time.time() - f.stat().st_mtime) / 60)
         except OSError as e:
             return {"host": host, "error": str(e)}
-        return {"host": host, "head": lines[0] if lines else "", "age_min": age,
-                "findings": [l for l in lines[1:] if l[:4].strip() in ("CRIT", "WARN")][:30]}
+        out = {"host": host, "head": lines[0] if lines else "", "age_min": age,
+               "findings": [l for l in lines[1:] if l[:4].strip() in ("CRIT", "WARN")][:30]}
+        # facts.json beside the report: what the guard's check knows about its machine as data (an
+        # object of its own shape, passed through as it is; the page and other readers pick keys)
+        ff = f.with_name("facts.json")
+        try:
+            st = ff.stat()
+            facts = json.loads(ff.read_text()) if st.st_size <= FACTS_MAX else None
+        except (OSError, ValueError):
+            facts = None
+        if isinstance(facts, dict):
+            out["facts"], out["facts_age_min"] = facts, round((time.time() - st.st_mtime) / 60)
+        return out
 
     def machine(self):
         out = {"name": self.cfg.machine, "disks": {}, "load": None, "uptime_h": None, "gpu": {}}
@@ -391,13 +408,14 @@ class Collector:
                     out["gpu"]["lock"] = self.cfg.gpu_lock.read_text(errors="replace").strip()[:120] or None
                 except OSError:
                     pass
-            o, _ = self.run("nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits", timeout=15)
-            if o:
-                try:
-                    u, m, t = [x.strip() for x in o.strip().split(",")]
-                    out["gpu"].update({"util_pct": int(u), "mem_used_mb": int(m), "mem_total_mb": int(t)})
-                except ValueError:
-                    pass
+            o, _ = self.run("nvidia-smi", "--query-gpu=" + ",".join(q for q, _, _ in GPU_FIELDS), "--format=csv,noheader,nounits", timeout=15)
+            if o and o.strip():
+                # the first card's line; a value the driver does not know ("[N/A]") leaves its key out
+                for (_, key, digits), x in zip(GPU_FIELDS, o.strip().splitlines()[0].split(",")):
+                    try:
+                        out["gpu"][key] = round(float(x.strip()), digits) if digits else round(float(x.strip()))
+                    except ValueError:
+                        pass
         return out
 
     # ---- history --------------------------------------------------------------------------
