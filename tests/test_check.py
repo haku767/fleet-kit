@@ -104,6 +104,28 @@ class RenderTests(unittest.TestCase):
         self.assertIn("round_bots='myapp-dev'", files["machines/box/lists.sh"])
         self.assertIn("review_bots='myapp-plan'", files["machines/box/lists.sh"])
 
+    def test_a_box_stack_words_the_checks_and_stands_alone_in_the_allow_list(self):
+        text = TWO_STACKS.replace('stacks = ["rust", "nix"]', 'stacks = ["rust", "nix", "box"]').replace(
+            "[projects.p]", '[stacks.box]\ntest = "bot-round box {each}"\nbox = true\nintro = "in the build container, one per call"\n'
+            'allow = ["bot-round box *", "nix flake lock*"]\nenv = { CARGO_HOME = "{scratch}/cargo" }\n[projects.p]').replace(
+            'test_extra = "extra-check"', 'test_extra = "extra-check"\ntest_extra_box = "bot-round box extra-check"')
+        dev = render.render(tomllib.loads(text))["bots/p-dev.conf"]
+        self.assertIn("test_cmd_nix='in the build container, one per call: bot-round box cargo fmt --check; "
+                      "bot-round box cargo test --locked; bot-round box extra-check'", dev)
+        allow = [line for line in dev.splitlines() if line.startswith("allow=")][0]
+        self.assertIn("Bash(bot-round box *)", allow)
+        self.assertIn("Bash(nix flake lock*)", allow)
+        self.assertIn("Bash(git *)", allow)
+        for bare in ("Bash(cargo test *)", "Bash(nix *)", "Bash(extra-check)"):   # a stack's, an add-on's, allow_extra
+            self.assertNotIn(bare, allow)
+        self.assertIn("box='--cache /data/p-dev -e CARGO_TARGET_DIR -e CARGO_HOME'", dev)
+        self.assertIn("CARGO_HOME='/data/p-dev/cargo'", dev)
+
+    def test_without_a_box_stack_the_conf_has_no_box_line(self):
+        dev = render.render(tomllib.loads(TWO_STACKS))["bots/p-dev.conf"]
+        self.assertNotIn("\nbox=", dev)
+        self.assertIn("Bash(cargo test *)", dev)
+
     def test_addon_stack_account_and_ready_also(self):
         files = render.render(tomllib.loads(TWO_STACKS))
         dev = files["bots/p-dev.conf"]

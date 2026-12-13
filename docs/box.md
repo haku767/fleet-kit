@@ -69,5 +69,35 @@ second kind.
 - It does not narrow the account's network: what the account may reach, the command may
   reach, apart from the host's loopback. A machine that lets the account onto a private
   network lets the box onto it.
-- It does not decide what runs in it. The round's allowlist does: with the box in place, a
-  project's checks are `fleet-box ... -- <check>` and nothing that builds is allowed bare.
+- It does not decide what runs in it. The round's allow list does, see below.
+
+## In the rounds
+
+A project's rounds use the box when one of its stacks is a box stack: an add-on (its `test`
+wraps the others' commands with `{each}`) with `box = true`.
+
+    [stacks.box]
+    test = "bot-round box {each}"
+    box = true
+    intro = "in the build container, one per call"
+    allow = ["bot-round box *", "nix flake lock*"]
+    env = { CARGO_HOME = "{scratch}/cargo" }      # the container has no ~/.cargo
+
+    [projects.app]
+    stacks = ["rust", "box"]
+
+What changes for that project's dev bot:
+
+- **The checks** in its prompt are the box stack's wording: `bot-round box cargo test`, one per
+  call. `test_extra_<stack>` gives the project's extra check in the same form.
+- **The allow list** is the box stack's alone (beside `git`, `gh` and the reading commands every
+  round has): the other stacks' commands and the project's `allow_extra` are left out, so
+  nothing that builds or tests is allowed in the account itself.
+- **`bot-round box <command...>`** runs the command through `fleet-box` with the options from
+  the bot's `.conf` (root's, like the allow list): the bot's scratch directory as the cache, the
+  round's environment by name, `--dev-shell` when the work tree has a `flake.nix`. It refuses to
+  run outside a work tree under the bot's `work/`. The caller chooses the command, never the
+  mounts.
+
+The account needs sub-uids for rootless podman, and `fleet-box` and its tools tree on the
+machine. git and gh stay outside the box: it has no credentials.

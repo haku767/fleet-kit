@@ -104,6 +104,12 @@ class Fleet:
             (addons if "{each}" in (st.get("test") or "") else main).append(st)
         return main, addons
 
+    def box_stacks(self, p):
+        """The project's add-on stacks with `box = true`: their wrapper is the build container
+        (fleet-box, through `bot-round box`). Such a stack stands alone: the checks are worded
+        through it only, and the allow list holds its commands and none that build outside."""
+        return [st for st in self.project_stacks(p)[1] if st.get("box")]
+
     def test_cmd(self, p):
         main, addons = self.project_stacks(p)
         base = p.get("test") or "; ".join(st["test"] for st in main if st.get("test"))
@@ -126,9 +132,9 @@ class Fleet:
             return ""
         base = p.get("test") or "; ".join(st["test"] for st in main if st.get("test"))
         out = []
-        for st in addons:
+        for st in self.box_stacks(p) or addons:
             cmds = [st["test"].replace("{each}", c) for c in split_commands(base)]
-            text = "inside the repository's dev shell, one per call: " + "; ".join(cmds)
+            text = (st.get("intro") or "inside the repository's dev shell, one per call") + ": " + "; ".join(cmds)
             extra = p.get(f"test_extra_{st['_name']}", p.get("test_extra"))   # the add-on's own wording when given
             if extra:
                 text += "; " + extra
@@ -140,9 +146,14 @@ class Fleet:
     def allow(self, p):
         main, addons = self.project_stacks(p)
         items = ["git *", "gh *"]
-        for st in main + addons:
-            items += st.get("allow") or []
-        items += p.get("allow_extra") or []
+        box = self.box_stacks(p)
+        if box:   # nothing that builds outside the container: not the stacks' commands, not allow_extra
+            for st in box:
+                items += st.get("allow") or []
+        else:
+            for st in main + addons:
+                items += st.get("allow") or []
+            items += p.get("allow_extra") or []
         items += COMMON_ALLOW
         seen, out = set(), []
         for i in items:
@@ -161,6 +172,14 @@ class Fleet:
                 env.update(st.get("env") or {})
         home, scratch = self.paths(machine, account)
         return {k: v.replace("{scratch}", scratch).replace("{home}", home) for k, v in env.items()}
+
+    def box_args(self, p, machine, account):
+        """fleet-box's options for `bot-round box`, or "" without a box stack: the bot's scratch
+        directory as the cache, and the round's environment by name (the conf exports the values)."""
+        if not self.box_stacks(p):
+            return ""
+        _, scratch = self.paths(machine, account)
+        return " ".join([f"--cache {scratch}"] + [f"-e {k}" for k in self.env(p, machine, account)])
 
     def trusted(self, p):
         """Who may set `ready`: the owner, the fleet's reviewer, the project's plan bot, `ready_also`."""
@@ -207,6 +226,8 @@ def conf(fl, pname, p, kind, b, account, machine):
     if kind == "dev":
         lines += [f"app={q(fl.app(b, 'dev'))}", f"trusted={q(fl.trusted(p))}", f"test_cmd={q(fl.test_cmd(p))}",
                   f"test_cmd_nix={q(fl.test_cmd_addon(p))}", f"allow={q(fl.allow(p))}"]
+        if fl.box_stacks(p):
+            lines.append(f"box={q(fl.box_args(p, machine, account))}")
         knobs = dict(ROUND_DEFAULTS, **(defaults.get("round") or {}))
     else:   # plan (its own review rounds) or review (the fleet's reviewer, one conf per project)
         dev = p.get("dev") if isinstance(p.get("dev"), dict) else None
