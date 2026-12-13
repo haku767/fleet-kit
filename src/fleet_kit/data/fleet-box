@@ -118,7 +118,9 @@ def make_root(tools, state=None):
     overlay above it (--rootfs DIR:O), so what podman and CDI add (mount points of the clone and
     the caches, /etc/hosts, the card's files, all owned by the container's root) lands in a layer
     that goes with the container, and this directory stays as it is made here."""
-    tools = Path(tools)
+    # resolved: the links are followed inside the container, where only /nix/store is the host's;
+    # a tree named through a link elsewhere (/etc/fleet/box-tools) would point at nothing there
+    tools = Path(tools).resolve()
     if not (tools / "bin").is_dir():
         raise Refused(f"{tools}/bin is missing: the machine provides the tools tree (FLEET_BOX_TOOLS), or name an --image")
     root = (state or STATE) / "root"
