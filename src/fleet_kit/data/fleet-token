@@ -99,8 +99,32 @@ def installation(auth):
     return next((i for i in inst if i["account"]["login"].lower() == own), inst[0])
 
 
+SERVICE_WAIT = 30    # seconds an account without keys waits for the token service to come back
+
+
+def wait_for_service(app, scope, conf, wait=None, sleep=time.sleep, ask=None):
+    """An account that has no keys of its own lives from the token service. When the service
+    does not answer, it is most likely restarting (a rebuild that brought new scripts: about
+    three seconds, in which a bot's timer fired and the round died for want of a token,
+    2026-12-13); so ask again every second for a while before giving up. An account with keys
+    does not wait: the keys are its answer."""
+    ask = ask or from_service
+    wait = SERVICE_WAIT if wait is None else wait
+    if (conf / "app-id").exists():
+        return None
+    for _ in range(wait):
+        sleep(1)
+        served = ask(app, scope)
+        if served is not None:
+            return served
+    sys.exit(f"fleet-token: the token service at {SOCK} did not answer for {wait} s and this account has no keys "
+             f"of its own ({conf}/app-id is missing; see fleet-token --help)")
+
+
 def token(app=None, scope=None):
     served = from_service(app, scope)
+    if served is None:
+        served = wait_for_service(app, scope, CONF / app if app else CONF)
     if served is not None:
         if "token" in served:
             return served["token"]
