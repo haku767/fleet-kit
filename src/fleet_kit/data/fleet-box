@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""fleet-box: run a build or a test in a container that sees the clone and nothing else of the
+account (fleet-kit).
+
+A bot builds and tests code it did not write: the project's own, and the build scripts of every
+dependency. fleet-box runs one command in a rootless podman container of the calling account:
+
+  - the clone (the git work tree around the current directory) is mounted writable at its own
+    path; a linked work tree gets its repository's git directory read-only beside it
+  - the account's home is not there: no ~/.claude, no ~/.config, no token cache; /run is the
+    container's own, so the token service's socket is not there either
+  - the root is read-only; /tmp and $HOME (/home/box) are tmpfs and gone afterwards
+  - the network is the account's own (rootless: every packet leaves as the account's uid, so the
+    machine's egress rules hold), and of the host's local ports only the proxy's is reachable
+    (the port of $https_proxy when that is on 127.0.0.1) plus the ones named with --port
+  - no capabilities, no new privileges
+
+The tools come from one of two places. Without --image the root is a small directory of links
+into /nix/store, which is mounted read-only: $FLEET_BOX_TOOLS (default /etc/fleet/box-tools) is a
+tree the machine provides, and what it holds is what the box has of a base system: bin/ (a
+shell, coreutils, git, curl, ...) becomes /bin, every entry of etc/ (ssl/certs, fonts,
+zoneinfo, ...) becomes that entry of /etc, share/ becomes /usr/share. --dev-shell adds the
+project's own toolchain from its flake. A test that fails in the box and passes outside names
+something the project takes from the host without saying so: it belongs into the project's dev
+shell, or, when every project may expect it, into the tools tree. With --image the root is that
+image and the toolchain is what the image holds.
+
+  fleet-box [options] [--] command [args...]
+
+  --clone DIR       the directory to mount writable (default: the git work tree around the
+                    current directory, else the current directory)
+  --cache DIR       a second writable directory at its own path, for build caches that outlive
+                    the run (repeatable; created when missing)
+  --ro DIR          a read-only directory at its own path (repeatable): models, test data
+  -e NAME[=VALUE]   an environment variable for the command (without a value: the caller's)
+  --dev-shell       the toolchain of the clone's flake: `nix print-dev-env` runs outside the
+                    container (it evaluates and fetches, the nix sandbox builds; no hook of the
+                    project runs), its result is kept until flake.nix or flake.lock change and
+                    sourced inside before the command, where the shell hook runs
+  --env-file FILE   a shell file to source inside before the command, instead of --dev-shell
+  --image IMAGE     an image as the root instead of the tools tree
+  --gpu             the graphics card through CDI (nvidia.com/gpu=all)
+  --port N          a port of the host's 127.0.0.1 that the command may reach (repeatable)
+  --timeout SECS    stop the container after that long
+  --print           print the podman command instead of running it
+
+The exit status is the command's (podman's own failures: 125 and up).
+"""
+import argparse, hashlib, os, shlex, subprocess, sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+TOOLS = os.environ.get("FLEET_BOX_TOOLS", "/etc/fleet/box-tools")
+STATE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "fleet-box"
+HOME = "/home/box"
+INSIDE = "/run/fleet-box"      # where the prepared environment file is mounted
+PROXY_VARS = ("https_proxy", "http_proxy", "HTTPS_PROXY", "HTTP_PROXY", "no_proxy", "NO_PROXY")
+MOUNT_POINTS = ("etc", "usr/bin", "usr/share", "tmp", "proc", "dev", "sys", "run", "nix/store", "home/box")
+
+
+class Refused(Exception):
+    pass
+
+
+def git(clone, *args):
+    r = subprocess.run(["git", "-C", str(clone), *args], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def find_clone(cwd):
+    """The work tree around cwd, or cwd itself outside a repository."""
+    top = git(cwd, "rev-parse", "--show-toplevel")
+    return Path(top) if top else Path(cwd)
+
+
+def common_git_dir(clone):
+    """A linked work tree's .git is a file that points into the repository it belongs to; that
+    directory, when it lies outside the clone, or None."""
+    common = git(clone, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if not common:
+        return None
+    common = Path(common)
+    return None if common == clone or clone in common.parents else common
+
+
+def check_clone(clone, home):
+    """The clone is the one thing the command may write: never the home or a directory above it."""
+    clone, home = Path(clone).resolve(), Path(home).resolve()
+    if not clone.is_dir():
+        raise Refused(f"{clone} is not a directory")
+    if clone == home or clone in home.parents or clone == Path("/"):
+        raise Refused(f"{clone} holds the account's home: the box mounts a clone, not the home")
+    return clone
+
+
+def proxy_port(env):
+    """The port of the proxy on this machine's loopback that the environment names, or None."""
+    for name in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"):
+        url = env.get(name)
+        if not url:
+            continue
+        u = urlsplit(url if "://" in url else "http://" + url)
+        if u.hostname in ("127.0.0.1", "localhost") and u.port:
+            return u.port
+    return None
+
+
+def network(ports):
+    """pasta, the rootless default: the container has no way to the host's loopback but the
+    ports forwarded here (-T: the container's 127.0.0.1:N is the host's)."""
+    if not ports:
+        return "pasta"
+    return "pasta:" + ",".join(f"-T,{p}" for p in sorted(set(ports)))
+
+
+def make_root(tools, state=None):
+    """The root directory: mount points and links into the tools tree. The container runs on an
+    overlay above it (--rootfs DIR:O), so what podman and CDI add (mount points of the clone and
+    the caches, /etc/hosts, the card's files, all owned by the container's root) lands in a layer
+    that goes with the container, and this directory stays as it is made here."""
+    tools = Path(tools)
+    if not (tools / "bin").is_dir():
+        raise Refused(f"{tools}/bin is missing: the machine provides the tools tree (FLEET_BOX_TOOLS), or name an --image")
+    root = (state or STATE) / "root"
+    for d in MOUNT_POINTS:
+        (root / d).mkdir(parents=True, exist_ok=True)
+    links = {"bin": tools / "bin", "usr/bin/env": tools / "bin/env"}
+    # entry by entry, not the directories themselves: podman and CDI add files of their own to
+    # /etc and /usr/share (hosts, resolv.conf, the card's configuration)
+    for inside, outside in (("etc", "etc"), ("usr/share", "share")):
+        if (tools / outside).is_dir():
+            for entry in sorted((tools / outside).iterdir()):
+                links[f"{inside}/{entry.name}"] = entry
+        for stale in (root / inside).iterdir():      # an entry the tools tree had last time
+            if stale.is_symlink() and f"{inside}/{stale.name}" not in links:
+                stale.unlink()
+    for name, target in links.items():
+        link = root / name
+        if link.is_symlink() and Path(os.readlink(link)) == target:
+            continue
+        if link.is_symlink() or link.is_file():
+            link.unlink()
+        link.symlink_to(target)
+    return root
+
+
+def dev_shell(clone, state=None, run=subprocess.run):
+    """The clone's dev shell as a file to source, made outside the container and kept under a
+    name that changes with flake.nix and flake.lock. The profile beside it keeps the store paths
+    from the garbage collector."""
+    if not (clone / "flake.nix").is_file():
+        raise Refused(f"--dev-shell: {clone} has no flake.nix")
+    h = hashlib.sha256(str(clone).encode())
+    for name in ("flake.nix", "flake.lock"):
+        f = clone / name
+        h.update(f.read_bytes() if f.is_file() else b"-")
+    d = (state or STATE) / "env" / h.hexdigest()[:16]
+    env = d / "env.sh"
+    if not env.is_file():
+        d.mkdir(parents=True, exist_ok=True)
+        r = run(["nix", "print-dev-env", "--profile", str(d / "profile"), str(clone)], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise Refused("--dev-shell: nix print-dev-env failed:\n" + r.stderr.strip()[-2000:])
+        tmp = d / "env.sh.new"
+        tmp.write_text(r.stdout)
+        tmp.replace(env)
+    return env
+
+
+def podman_args(o, clone, env, root=None, env_file=None, gitdir=None, cwd=None):
+    """The podman command line. o: the parsed options; env: the caller's environment."""
+    a = ["podman", "run", "--rm", "--read-only", "--userns=keep-id", "--cap-drop=all",
+         "--security-opt", "no-new-privileges", "--log-driver", "none"]
+    ports = list(o.port)
+    pp = proxy_port(env)
+    if pp:
+        ports.append(pp)
+    a += ["--network", network(ports)]
+    a += ["--tmpfs", "/tmp:exec,mode=1777", "--tmpfs", f"{HOME}:exec,mode=1777"]
+    a += ["-v", f"{clone}:{clone}:rw", "-w", str(cwd or clone)]
+    if gitdir:
+        a += ["-v", f"{gitdir}:{gitdir}:ro"]
+    for d in o.cache:
+        a += ["-v", f"{d}:{d}:rw"]
+    for d in o.ro:
+        a += ["-v", f"{d}:{d}:ro"]
+    if env_file:
+        a += ["-v", f"{env_file}:{INSIDE}/env.sh:ro"]
+    if o.gpu:
+        a += ["--device", "nvidia.com/gpu=all"]
+    if o.timeout:
+        a += ["--timeout", str(o.timeout)]
+    a += ["--env", f"HOME={HOME}"]
+    for name in PROXY_VARS:
+        if env.get(name) and (pp or name.lower() == "no_proxy"):
+            a += ["--env", f"{name}={env[name]}"]
+    for e in o.e:
+        a += ["--env", e]
+    if o.image:
+        a += [o.image]
+    else:
+        a += ["-v", "/nix/store:/nix/store:ro", "--env", "PATH=/bin:/usr/bin",
+              "--env", "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"]
+        a += ["--rootfs", f"{root}:O"]
+    if env_file:
+        # the environment file is the project's: what it runs (the shell hook) runs in here
+        a += ["/bin/bash", "-c", f'. {INSIDE}/env.sh; exec "$@"', "fleet-box"]
+    return a + list(o.command)
+
+
+def parse(argv):
+    p = argparse.ArgumentParser(prog="fleet-box", description="run a command in a container that sees only the clone",
+                                epilog="see the head of this file for what the box is")
+    p.add_argument("--clone")
+    p.add_argument("--cache", action="append", default=[])
+    p.add_argument("--ro", action="append", default=[])
+    p.add_argument("-e", action="append", default=[], metavar="NAME[=VALUE]")
+    p.add_argument("--dev-shell", action="store_true")
+    p.add_argument("--env-file")
+    p.add_argument("--image")
+    p.add_argument("--gpu", action="store_true")
+    p.add_argument("--port", action="append", default=[], type=int)
+    p.add_argument("--timeout", type=int)
+    p.add_argument("--print", action="store_true")
+    p.add_argument("command", nargs=argparse.REMAINDER)
+    o = p.parse_args(argv)
+    if o.command[:1] == ["--"]:
+        o.command = o.command[1:]
+    if not o.command:
+        p.error("no command")
+    if o.dev_shell and o.env_file:
+        p.error("--dev-shell and --env-file exclude each other")
+    return o
+
+
+def main(argv=None):
+    o = parse(sys.argv[1:] if argv is None else argv)
+    env = os.environ
+    try:
+        cwd = Path.cwd()
+        clone = check_clone(o.clone or find_clone(cwd), Path.home())
+        if clone != cwd and clone not in cwd.parents:
+            cwd = clone
+        o.cache = [str(Path(d).resolve()) for d in o.cache]
+        o.ro = [str(Path(d).resolve()) for d in o.ro]
+        for d in o.cache:
+            Path(d).mkdir(parents=True, exist_ok=True)
+        for d in o.ro:
+            if not Path(d).exists():
+                raise Refused(f"--ro {d} does not exist")
+        root = None if o.image else make_root(TOOLS)
+        env_file = dev_shell(clone) if o.dev_shell else (Path(o.env_file).resolve() if o.env_file else None)
+        if env_file and not env_file.is_file():
+            raise Refused(f"--env-file {env_file} does not exist")
+        args = podman_args(o, clone, env, root=root, env_file=env_file, gitdir=common_git_dir(clone), cwd=cwd)
+    except Refused as e:
+        print(f"fleet-box: {e}", file=sys.stderr)
+        return 2
+    if o.print:
+        print(" ".join(shlex.quote(x) for x in args))
+        return 0
+    return subprocess.run(args).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())
