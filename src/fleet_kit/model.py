@@ -39,7 +39,7 @@ KEYS = {
     "page": {"set", "sets", "collect_every", "labels"},   # plus one table per set, [page.<set>], its knobs
     "page.labels": {"ready", "next", "decide", "live"},
     "machine": {"role", "family", "home_root", "scratch_root", "page", "guard", "courier", "admin", "disks", "gpu"},
-    "stack": {"test", "allow", "env", "note"},
+    "stack": {"test", "allow", "env", "note", "intro", "box"},
     "project": {"repo", "stacks", "test", "test_extra", "test_note", "ci", "ci_note", "ci_checks", "review_note",
                 "allow_extra", "env", "runner", "reads", "deploy", "paused", "owner_app", "ready_also", "plan", "dev", "machine",
                 "reviews", "kind"},
