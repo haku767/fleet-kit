@@ -124,6 +124,13 @@ class BoxTests(unittest.TestCase):
         for d in ("tmp", "proc", "dev", "nix/store", "home/box"):
             self.assertTrue((root / d).is_dir(), d)
 
+    def test_a_tools_tree_behind_a_link_is_linked_by_its_real_path(self):
+        t = self.tools()
+        (self.tmp / "etc-link").symlink_to(t)
+        root = self.fb.make_root(self.tmp / "etc-link", state=self.tmp / "state")
+        self.assertEqual(os.readlink(root / "bin"), str(t / "bin"))
+        self.assertEqual(os.readlink(root / "etc/ssl"), str(t / "etc/ssl"))
+
     def test_the_root_follows_a_changed_tools_tree(self):
         t = self.tools()
         root = self.fb.make_root(t, state=self.tmp / "state")
