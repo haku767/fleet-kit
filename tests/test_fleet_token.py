@@ -78,5 +78,41 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
 
+
+class ServiceWaitTests(unittest.TestCase):
+    """An account without keys waits for a token service that is restarting."""
+
+    def setUp(self):
+        import pathlib as _p, tempfile
+        self.ft = load()
+        self.conf = _p.Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_the_service_comes_back_after_a_few_seconds(self):
+        answers = [None, None, {"token": "t"}]
+        slept = []
+        served = self.ft.wait_for_service(None, None, self.conf, sleep=slept.append, ask=lambda a, s: answers.pop(0))
+        self.assertEqual(served, {"token": "t"})
+        self.assertEqual(slept, [1, 1, 1])
+
+    def test_an_account_with_keys_does_not_wait(self):
+        (self.conf / "app-id").write_text("1")
+        slept = []
+        self.assertIsNone(self.ft.wait_for_service(None, None, self.conf, sleep=slept.append, ask=lambda a, s: None))
+        self.assertEqual(slept, [])
+
+    def test_a_service_that_stays_away_is_named_in_the_error(self):
+        slept = []
+        with self.assertRaises(SystemExit) as e:
+            self.ft.wait_for_service(None, None, self.conf, wait=5, sleep=slept.append, ask=lambda a, s: None)
+        self.assertEqual(len(slept), 5)
+        self.assertIn("did not answer for 5 s", str(e.exception))
+        self.assertIn("app-id is missing", str(e.exception))
+
+    def test_token_takes_the_answer_of_the_waited_for_service(self):
+        with mock.patch.object(self.ft, "from_service", return_value=None), \
+             mock.patch.object(self.ft, "wait_for_service", return_value={"token": "late"}):
+            self.assertEqual(self.ft.token(), "late")
+
+
 if __name__ == "__main__":
     unittest.main()
