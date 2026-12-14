@@ -24,6 +24,8 @@
 # APPROVED. The ruleset on main (pull request and a review required) stays the fence.
 # Logs: /srv/<bot>/log/review-<time>.log, `latest`; per review review-<pr>-<k>.{stream,live,json}
 # and the posted text review-<pr>-<k>.md. State: review/<pr>.state (reviews, head, verdict).
+# A reviewer for several projects (bot-review-for@<project>) has the project in these names:
+# review-<project>-<time>.log, review-<project>-<pr>-<k>.*; its state is review/<project>/<pr>.state.
 #
 # What a round may do: read (Read, Grep, Glob, cat, grep...), gh's read subcommands, `bot-review
 # get` for the API, git log/diff/show in the checkout, Write review.md. No build, no test run (CI
@@ -110,7 +112,7 @@ drop)
 *) echo "usage: bot-review [status | drop <pr> | get <path>]" >&2; exit 2 ;;
 esac
 
-logfile=$log/review-$(date -u +%Y%m%d-%H%M%S).log
+logfile=$log/review-${for_project:+$for_project-}$(date -u +%Y%m%d-%H%M%S).log
 ln -sf "$logfile" "$log/latest"
 exec >> "$logfile" 2>&1
 # What the round did, for the guard check (as in bot-round): <bot>-review.json, <bot>-review.log
@@ -183,7 +185,10 @@ news_since() {
 }
 
 # the candidates: the dev App's open pull requests that close an issue, lowest number first
-cands=$log/candidates
+# (in the project's own directory: one reviewer account runs a round per project, and with one
+# file in the shared log directory two rounds of the same second took it from each other, the
+# slower one dying on a missing file; it could as well have read the other project's list)
+cands=$rev/candidates
 gh pr list -R "$repo" --state open --limit 50 --json number,author,isDraft,headRefOid,closingIssuesReferences \
   --jq '[.[] | select(.isDraft | not) | select(.author.login == "app/'"$app"'") | select(.closingIssuesReferences | length > 0)]
         | sort_by(.number) | .[] | "\(.number) \(.headRefOid) \(.closingIssuesReferences[0].number)"' > "$cands" 2>>"$logfile" ||
@@ -236,7 +241,7 @@ git -C "$src" fetch -q origin "pull/$pr/head" 2>>"$logfile" || true
 git -C "$src" worktree remove --force "$rev/$pr" 2>/dev/null || rm -rf "$rev/$pr"
 git -C "$src" worktree add -q --detach "$rev/$pr" "$head"
 cd "$rev/$pr"
-base=$log/review-$pr-$k
+base=$log/review-${for_project:+$for_project-}$pr-$k   # per project: pull request numbers repeat across repositories
 prompt="You are $name, the plan bot of $repo, reviewing pull request #$pr (head $head) for issue #$issue, headless, in a read-only checkout of the pull request's head at $rev/$pr. Read the issue with its acceptance criteria and comments (gh issue view $issue --comments), the pull request (gh pr view $pr --comments), its earlier reviews and review comments (bot-review get repos/$repo/pulls/$pr/reviews, bot-review get repos/$repo/pulls/$pr/comments), the diff (gh pr diff $pr; git diff origin/$main...HEAD; the files here) and the checks (the round saw: $checks; gh pr checks $pr, gh run view <run id> --log-failed for a failed one).${ci_note}${review_note:+ $review_note} Judge against the acceptance criteria, what the earlier reviews asked, and whether the docs that belong to the code (architecture, config reference, user docs the issue names) moved with it. Write the review to review.md in this directory with the Write tool: the first line exactly 'VERDICT: APPROVE', 'VERDICT: REQUEST_CHANGES' or 'VERDICT: COMMENT', then the review in English, short and concrete, each point with file and line: one sentence on what is good, then what must change as a list. REQUEST_CHANGES only for what the criteria, the earlier reviews or the checks require and the dev bot can do in its branch; COMMENT when you cannot judge (criteria unclear, checks unknown) or when the next step is $owner's and not the dev bot's (a re-run of a job, a workflow_dispatch run, a merge despite a red $main, a decision), and say exactly what $owner must do; APPROVE when every criterion is met and the checks are green. A REQUEST_CHANGES is final for this head: the dev bot gets a fix round for it and the round does not look at the head again, so never ask the dev bot for what it cannot do (it has no Actions permission: it cannot re-run jobs). Do not build or run anything, do not change files except review.md, do not write to GitHub (no comments, labels, reviews): the round posts review.md as your review. $harness"
 run_claude "$base" "$model" "$prompt"
 # not signed in ("Failed to authenticate", stale credentials as after the 2026-10-10 reinstall):
