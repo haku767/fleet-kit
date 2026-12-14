@@ -114,6 +114,9 @@ if [ "${1:-}" = retry ]; then
   n=${2:?retry <issue number>}
   [ -f "$work/$n.state" ] || { echo "#$n: no state here" >&2; exit 1; }
   state_set $n aborted ""; state_set $n fixed ""; state_set $n fixed_review ""; state_set $n fixes 0
+  # without a pull request the attempts start anew as well: with two on the count the next round
+  # marked the issue again at once ("not marked; marking now") and never built it (2026-12-14)
+  [ -n "$(state_get $n pr)" ] || state_set $n attempts 0
   gh issue edit "$n" -R "$repo" --remove-label needs-haku >/dev/null 2>&1 || true
   echo "#$n: cleared; the next round answers the open review or failing check again (3 fix rounds anew), or makes its attempt (worktree kept)"; exit 0
 fi
