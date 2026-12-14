@@ -251,6 +251,22 @@ class CollectTests(unittest.TestCase):
         self.assertIn("step:guard:laptop", by)
         self.assertTrue(all(i["since"] for i in data["items"]))
 
+    def test_a_paused_project_puts_nothing_on_the_list(self):
+        self.doc["projects"]["lib"]["paused"] = True
+        self.cfg = collect.config(self.doc, machine="box", out=self.out, fleet_token="/x/fleet-token")
+        self.cfg.gh = "/x/gh"
+        data, _ = self.collect()
+        ids = {i["id"] for i in data["items"]}
+        self.assertFalse([i for i in data["items"] if i["project"] == "lib"])
+        self.assertNotIn("merge:other/lib#7", ids)
+        self.assertIn("merge:example/app#1", ids)            # the others as before
+        lib = next(p for p in data["projects"] if p["name"] == "lib")
+        self.assertTrue(lib["paused"])
+        self.assertTrue(lib["prs"])                           # the page still shows what is open there
+        self.run.fail.add("other/lib")                        # nor does an unreadable paused project
+        data, _ = self.collect()
+        self.assertNotIn("step:error:other/lib", {i["id"] for i in data["items"]})
+
     def test_since_survives_runs_and_hiccups(self):
         data1, _ = self.collect()
         since = {i["id"]: i["since"] for i in data1["items"]}

@@ -87,6 +87,7 @@ class Config:
     machines: list
     fleet_token: str = FLEET_TOKEN
     gh: str = field(default_factory=find_gh)
+    paused: list = field(default_factory=list)   # short names of the projects with `paused = true`
 
     @property
     def status(self):
@@ -146,7 +147,8 @@ def config(doc, machine=None, out=None, fleet_token=None):
                   labels=labels, page_set=page.get("set") or "default", page_sets=list(page.get("sets") or []),
                   knobs={k: v for k, v in page.items() if isinstance(v, dict) and k != "labels"},
                   projects=projects, bots=bots, owner_app=owner_app, machines=list(fl.machines),
-                  fleet_token=fleet_token or FLEET_TOKEN)
+                  fleet_token=fleet_token or FLEET_TOKEN,
+                  paused=[short[pn] for pn, p in fl.projects.items() if p.get("paused")])
 
 
 def now_iso():
@@ -544,7 +546,9 @@ class Collector:
         decide: an issue or pull request with the decide label. step: red CI on a pull request that
         is not a dev bot's (a dev bot fixes its own), a ready issue labelled live (needs the owner's
         desktop), a bot not signed in or with a bad outcome, a timer off while work waits for that
-        bot, a project the collector cannot read, a guard without a report or with CRIT findings."""
+        bot, a project the collector cannot read, a guard without a report or with CRIT findings.
+        A paused project puts nothing on the list: the page still shows it, but what is open there
+        waits on nobody until the owner takes the project up again."""
         L = self.cfg.labels
         out = []
 
@@ -556,6 +560,8 @@ class Collector:
         dev_bot = lambda a: self.who(a) in dev_names
         for p in data["projects"]:
             name, repo = p["name"], p["repo"]
+            if p.get("paused"):
+                continue
             if p.get("error"):
                 add("step", "error", "red", name, f"error:{repo}", p["error"])
                 continue
@@ -655,6 +661,9 @@ class Collector:
                 "machine": self.machine(),
             }
             data["history"] = self.history(envs, previous, pool)
+        for p in data["projects"]:
+            if p["name"] in cfg.paused:
+                p["paused"] = True
         data["items"] = self.since(self.items(data), previous)
         names = setmod.names(cfg.page_sets, cfg.assets)
         data["page"] = {"set": cfg.page_set, "sets": names, "labels": cfg.labels, "owner": cfg.owner, "fleet": cfg.fleet,
