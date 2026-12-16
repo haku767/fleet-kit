@@ -159,6 +159,10 @@ cd "$dir"
 git remote set-url origin "https://github.com/$repo.git"
 # no GitHub, no round (a laptop loses its uplink now and then); the timer comes back
 git fetch -q origin || { say "git fetch failed (network?), nothing done this round"; outcome=offline; exit 0; }
+# gh has to answer as well: every list below reads as empty when it fails, and the round then
+# says "no ready issue". A bot's ~/.local/bin/gh that still named a gh the system no longer had
+# kept its rounds idle for weeks that way, with a ready issue waiting (found 2026-12-15).
+gh api "repos/$repo" --jq .id >/dev/null || { say "gh does not answer for $repo (the message above; 'fleet-token setup' writes ~/.local/bin/gh anew), nothing done this round"; outcome=offline what="gh does not answer"; exit 0; }
 # the default branch, where branches start and pull requests go: main or master, by repository
 # (a first round died on origin/main where it is master, 2026-10-14); origin/HEAD knows it
 git remote set-head origin -a >/dev/null 2>&1 || true
