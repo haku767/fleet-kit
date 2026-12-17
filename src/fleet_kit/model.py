@@ -38,7 +38,7 @@ KEYS = {
     "defaults.review": {"every", "max_per_pr", "max_turns", "budget_usd", "model_small", "model_large"},
     "page": {"set", "sets", "collect_every", "labels"},   # plus one table per set, [page.<set>], its knobs
     "page.labels": {"ready", "next", "decide", "live"},
-    "machine": {"role", "family", "home_root", "scratch_root", "page", "guard", "courier", "admin", "disks", "gpu"},
+    "machine": {"role", "family", "home_root", "scratch_root", "page", "guard", "courier", "admin", "disks", "gpu", "workers"},
     "stack": {"test", "allow", "env", "note", "intro", "box"},
     "project": {"repo", "stacks", "test", "test_extra", "test_note", "ci", "ci_note", "ci_checks", "review_note",
                 "allow_extra", "env", "runner", "reads", "deploy", "paused", "owner_app", "ready_also", "plan", "dev", "machine",
@@ -218,6 +218,9 @@ def check(text, doc):
             err(f"{w}.disks", "a list of absolute paths")
         if "gpu" in m and not (isinstance(m["gpu"], bool) or (isinstance(m["gpu"], dict) and set(m["gpu"]) <= {"lock"})):
             err(f"{w}.gpu", "true, false, or { lock = \"/path\" }")
+        if "workers" in m and not (isinstance(m["workers"], int) and not isinstance(m["workers"], bool) and m["workers"] >= 0
+                                   and m.get("role") == "bots"):
+            err(f"{w}.workers", "the size of the machine's worker pool: a number from 0, on a machine with role bots")
         if m.get("role") not in ROLES:
             err(w, f"role must be one of {', '.join(ROLES)}")
         elif m["role"] == "bots":

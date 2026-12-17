@@ -12,12 +12,13 @@ Group=agents
 # the machine's outbound proxy for the calls to api.github.com, if it has one (KEY=VALUE lines,
 # the same values /etc/fleet/proxy.sh exports to the rounds); urllib takes https_proxy from the environment
 EnvironmentFile=-/etc/fleet/proxy.env
-ExecStart=/usr/local/bin/fleet-tokend --file /etc/fleet/fleet.toml --socket /run/fleet/token.sock --keys /var/lib/fleet/apps
+ExecStart=/usr/local/bin/fleet-tokend --file /etc/fleet/fleet.toml --socket /run/fleet/token.sock --keys /var/lib/fleet/apps --assignments /var/lib/fleet/assignments
 Restart=on-failure
 RestartSec=5
 RuntimeDirectory=fleet
 RuntimeDirectoryMode=0750
-StateDirectory=fleet
+# assignments/: who of the pool works on what; only this account writes there
+StateDirectory=fleet fleet/assignments
 StateDirectoryMode=0700
 UMask=0077
 NoNewPrivileges=yes

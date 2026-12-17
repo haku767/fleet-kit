@@ -40,7 +40,11 @@ request). A bot's own `app` still wins. With `[apps]` the machine runs the **tok
 Apps' keys under `/var/lib/fleet/apps/<slug>/`): it reads the caller's uid, looks the account
 up in the file and mints a token for that project's repository and that role's rights only;
 `fleet-token` asks it first and uses an account's own keys only where the service does not
-serve it. No bot holds a key. `uid` on a bot, guard, agent or the reviewer pins its
+serve it. No bot holds a key. A machine's **worker pool** (`workers = n` in `[machines.<m>]`:
+the accounts `worker-1` to `worker-n`) has no project of its own: a worker gets the token of its
+**assignment**, the file `/var/lib/fleet/assignments/<worker>.json` (worker, project, role
+`dev`, `review`, `test` or `deploy`, the time), which only the service's account writes, and
+nothing without one. `uid` on a bot, guard, agent or the reviewer pins its
 Unix uid, and `machines/<m>/fleet.json` from `fleet render` hands a machine whose
 configuration is code (`family = "nixos"`) its accounts, timers and lists as data.
 
