@@ -100,6 +100,12 @@ and `review`:
    account, `fleet apply rounds` installs and enables `fleet-tokend`, `--start` or `systemctl
    start fleet-tokend` once the keys are there). From then on `fleet-token` in any bot account
    asks the socket and gets a token for its own project and role only.
+   An account of the worker pool (`workers = 2` on the machine: `worker-1`, `worker-2`; the kit
+   does not make these accounts yet) is served by assignment instead: whoever hands out the
+   work writes, as the account `fleet`, `/var/lib/fleet/assignments/worker-1.json` with
+   `{"worker": "worker-1", "project": "myapp", "role": "dev", "since": "2026-01-31T12:00:00Z"}`,
+   and `fleet-token` in that account gets the token of that project and role (`dev` and
+   `deploy` write, `review` and `test` comment) until the file is gone or says something else.
 
 One App per bot (`app = ` in the bot's table, named `<owner>-<bot>`, installed on the
 project's repository only) still works and is what `fleet add-project` printed before.

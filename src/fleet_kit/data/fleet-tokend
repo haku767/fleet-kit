@@ -6,6 +6,7 @@ which role) and mints a GitHub App installation token restricted to that project
 and the role's permissions. `fleet-token` is its client.
 
   fleet-tokend [--file /etc/fleet/fleet.toml] [--socket /run/fleet/token.sock] [--keys /var/lib/fleet/apps]
+               [--assignments /var/lib/fleet/assignments]
 
 Keys: <keys>/<app slug>/app-id (one line) and app.pem (mode 600), one directory per App named
 in [apps] (dev, review, and [apps.<name>] slug). The socket is group-readable for `agents`.
@@ -19,11 +20,22 @@ Who gets what (from the file, by the caller's uid):
   a guard          app "dev": the projects in [guards.<g>] writes, the dev App, write;
                    else (the default) every repository the review App is installed on, review
                    rights (comments, issues, labels; contents read); scope "read" for read only
+  a worker         an account of the machine's pool (`workers = n` in [machines.<m>]: worker-1
+                   to worker-n) has no project of its own. It gets the token of its assignment
+                   and no other: the file <assignments>/<worker>.json, written by whoever hands
+                   out the work under the service's account,
+                     {"worker": "worker-1", "project": "myapp", "role": "dev", "since": "2026-01-31T12:00:00Z"}
+                   role dev or deploy: the project's repository, the dev App, write; review or
+                   test: the review App, review. No file, no token ("no assignment"); `app` in
+                   the request is ignored. The file is read at every request, so a new
+                   assignment holds at once; a token handed out before lives to its end (an hour
+                   at most). The directory and the file must be the service account's and
+                   writable for it alone, or the file is not believed.
   anyone else      nothing ("not served"; fleet-token falls back to keys of its own)
 A repository under another owner needs [apps.<name>] with that owner; a bot of such a project
 gets that App, a guard gets it with app "<name>" (read).
 """
-import base64, calendar, json, os, socket, socketserver, struct, subprocess, sys, threading, time, tomllib
+import base64, calendar, json, os, socket, socketserver, stat, struct, subprocess, sys, threading, time, tomllib
 import urllib.error, urllib.request
 from pathlib import Path
 
@@ -31,6 +43,8 @@ API = "https://api.github.com"
 WRITE = {"contents": "write", "pull_requests": "write", "issues": "write", "metadata": "read", "checks": "read", "actions": "read"}
 REVIEW = {"contents": "read", "pull_requests": "write", "issues": "write", "metadata": "read", "checks": "read", "actions": "read"}
 READ = {"contents": "read", "pull_requests": "read", "issues": "read", "metadata": "read", "checks": "read", "actions": "read"}
+ROLES = {"dev": ("dev", WRITE), "deploy": ("dev", WRITE), "review": ("review", REVIEW), "test": ("review", REVIEW)}   # an assignment's role: the App, the rights
+SINCE = "%Y-%m-%dT%H:%M:%SZ"   # an assignment's time, UTC
 MARGIN = 600          # seconds before a token's end at which a new one is minted
 RETRIES, PAUSES = 3, (2, 5)
 
@@ -70,9 +84,10 @@ def api(method, path, auth, data=None):
 class Fleet:
     """What the file says about accounts: uid -> (kind, project, repo, writes)."""
 
-    def __init__(self, doc, getpwnam=None):
+    def __init__(self, doc, getpwnam=None, assignments=None):
         import pwd
         self.doc = doc
+        self.assignments = Path(assignments) if assignments else None
         self.owner = (doc.get("fleet") or {}).get("owner", "")
         self.apps = doc.get("apps") or {}
         self.projects = doc.get("projects") or {}
@@ -88,13 +103,56 @@ class Fleet:
             self.add(r.get("account") or r["name"], "review", "*", "", [])
         for g, gv in (doc.get("guards") or {}).items():
             self.add(g, "guard", gv.get("project", ""), "", gv.get("writes") or [])
+        # the pool: worker-1..n, n from [machines.<m>] workers; which machine this is, the accounts say
+        counts = [m.get("workers") for m in (doc.get("machines") or {}).values() if isinstance(m, dict)]
+        for i in range(1, max([c for c in counts if isinstance(c, int) and not isinstance(c, bool)], default=0) + 1):
+            self.add(f"worker-{i}", "worker", "", "", [], keep=True)
 
-    def add(self, account, kind, project, repo, writes):
+    def add(self, account, kind, project, repo, writes, keep=False):
         try:
             uid = self.getpwnam(account)
         except KeyError:
             return   # not on this machine
+        if keep and uid in self.by_uid:
+            return   # an account the file names as a bot or guard stays that
         self.by_uid[uid] = (account, kind, project, repo, writes)
+
+    def assignment(self, account):
+        """A worker's assignment as (project, role), or a str why it has none. The file is
+        <assignments>/<account>.json; it counts only when the directory and the file belong to
+        the service's account and nobody else can write them."""
+        if not self.assignments:
+            return f"no assignment: {account} has no work (the service runs without --assignments)"
+        path = self.assignments / f"{account}.json"
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return f"no assignment: {account} has no work"
+        except OSError as e:
+            return f"no assignment: {path} cannot be read ({e.strerror})"
+        with os.fdopen(fd, "rb") as f:
+            st, dst = os.fstat(f.fileno()), os.stat(self.assignments)
+            if not stat.S_ISREG(st.st_mode) or any(x.st_uid != os.geteuid() or x.st_mode & 0o022 for x in (st, dst)):
+                return f"no assignment: {path} or its directory is not the service account's alone (owner, mode)"
+            try:
+                a = json.loads(f.read(65536))
+            except ValueError:
+                return f"no assignment: {path} is not JSON"
+        if not isinstance(a, dict) or a.get("worker") != account:
+            return f"no assignment: {path} does not name {account} as its worker"
+        project, role = a.get("project"), a.get("role")
+        p = self.projects.get(project) if isinstance(project, str) else None
+        if not isinstance(p, dict) or "/" not in str(p.get("repo", "")):
+            return f"no assignment: {path} names a project the file does not have ({project!r})"
+        if p.get("paused"):
+            return f"no assignment: the project {project} is paused"
+        if not isinstance(role, str) or role not in ROLES:
+            return f"no assignment: {path} names no role of {', '.join(ROLES)} ({role!r})"
+        try:
+            time.strptime(a.get("since"), SINCE)
+        except (TypeError, ValueError):
+            return f"no assignment: {path} needs since, the time it was handed out, as 2026-01-31T12:00:00Z"
+        return project, role
 
     def slug_for(self, role, owner):
         """The App to use: the fleet's dev/review App for the owner's repositories, else the
@@ -113,6 +171,15 @@ class Fleet:
         if not who:
             return "not served: this account is no bot, reviewer or guard of the fleet"
         account, kind, project, repo, writes = who
+        if kind == "worker":
+            a = self.assignment(account)
+            if isinstance(a, str):
+                return a
+            project, role = a
+            app, perms = ROLES[role]
+            owner, name = self.projects[project]["repo"].split("/", 1)
+            slug = self.slug_for(app, owner)
+            return (slug, [name], perms) if slug else f"no App for {owner} in [apps]"
         if kind == "dev":
             owner, name = repo.split("/", 1)
             slug = self.slug_for("dev", owner)
@@ -231,9 +298,9 @@ def peer_uid(sock):
     return uid
 
 
-def serve(doc, keys, path, group="agents"):
+def serve(doc, keys, path, group="agents", assignments=None):
     import grp
-    fleet = Fleet(doc)
+    fleet = Fleet(doc, assignments=assignments)
     minter = Minter(keys)
 
     class Handler(socketserver.StreamRequestHandler):
@@ -270,6 +337,7 @@ def serve(doc, keys, path, group="agents"):
 
 def main(argv):
     file, path, keys = "/etc/fleet/fleet.toml", "/run/fleet/token.sock", "/var/lib/fleet/apps"
+    assignments = "/var/lib/fleet/assignments"
     it = iter(argv)
     for a in it:
         if a == "--file":
@@ -278,11 +346,13 @@ def main(argv):
             path = next(it)
         elif a == "--keys":
             keys = next(it)
+        elif a == "--assignments":
+            assignments = next(it)
         else:
             sys.exit(__doc__)
     with open(file, "rb") as f:
         doc = tomllib.load(f)
-    serve(doc, keys, path)
+    serve(doc, keys, path, assignments=assignments)
 
 
 if __name__ == "__main__":

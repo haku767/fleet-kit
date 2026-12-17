@@ -75,6 +75,106 @@ class GrantTests(unittest.TestCase):
         self.assertEqual(f.grant(1202)[:2], ("someone-fleet", ["other"]))
 
 
+class AssignmentTests(unittest.TestCase):
+    """A worker of the pool gets the token of its assignment file and no other."""
+
+    def setUp(self):
+        self.td = load("fleet_tokend")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = pathlib.Path(self.tmp.name) / "assignments"
+        self.dir.mkdir(mode=0o700)
+        d = doc()
+        d["machines"]["box"]["workers"] = 2
+        self.uids = dict(UIDS, **{"worker-1": 1401, "worker-2": 1402, "worker-3": 1403})
+        self.fleet = self.td.Fleet(d, getpwnam=self.uids.__getitem__, assignments=self.dir)
+
+    def assign(self, worker="worker-1", name=None, mode=0o600, **change):
+        a = dict({"worker": worker, "project": "myapp", "role": "dev", "since": "2026-01-31T12:00:00Z"}, **change)
+        f = self.dir / f"{name or worker}.json"
+        f.write_text(json.dumps(a))
+        f.chmod(mode)
+        return f
+
+    def test_the_pool_is_as_large_as_the_file_says(self):
+        self.assertEqual(self.fleet.by_uid[1402][:2], ("worker-2", "worker"))
+        self.assertNotIn(1403, self.fleet.by_uid)
+        self.assign("worker-3")
+        self.assertTrue(self.fleet.grant(1403).startswith("not served"))
+
+    def test_no_file_no_token(self):
+        g = self.fleet.grant(1401)
+        self.assertTrue(g.startswith("no assignment"), g)
+        self.assign("worker-2")
+        self.assertTrue(self.fleet.grant(1401).startswith("no assignment"))   # another worker's file is not mine
+
+    def test_each_role_gets_its_app_and_rights(self):
+        for role, slug, perms in (("dev", "example-fleet-dev", self.td.WRITE), ("deploy", "example-fleet-dev", self.td.WRITE),
+                                  ("review", "example-fleet-review", self.td.REVIEW), ("test", "example-fleet-review", self.td.REVIEW)):
+            self.assign(role=role)
+            self.assertEqual(self.fleet.grant(1401), (slug, ["myapp"], perms), role)
+
+    def test_a_new_assignment_holds_at_once_and_app_is_ignored(self):
+        self.assign(project="myapp", role="review")
+        self.assertEqual(self.fleet.grant(1401, "dev")[::2], ("example-fleet-review", self.td.REVIEW))
+        self.assign(project="notes", role="deploy")
+        self.assertEqual(self.fleet.grant(1401)[:2], ("example-fleet-dev", ["notes"]))
+        (self.dir / "worker-1.json").unlink()
+        self.assertTrue(self.fleet.grant(1401).startswith("no assignment"))
+
+    def test_a_file_that_says_something_else_is_refused(self):
+        for change, why in (({"worker": "worker-2"}, "does not name worker-1"), ({"project": "nothing"}, "project"),
+                            ({"role": "admin"}, "role"), ({"since": "yesterday"}, "since"), ({"since": None}, "since")):
+            self.assign(name="worker-1", **change)
+            g = self.fleet.grant(1401)
+            self.assertTrue(isinstance(g, str) and g.startswith("no assignment") and why in g, (change, g))
+        (self.dir / "worker-1.json").write_text("not json")
+        self.assertIn("not JSON", self.fleet.grant(1401))
+
+    def test_a_paused_project_gives_nothing(self):
+        self.fleet.projects["myapp"]["paused"] = True
+        self.assign()
+        self.assertIn("paused", self.fleet.grant(1401))
+
+    def test_a_file_others_can_write_is_not_believed(self):
+        self.assign(mode=0o664)
+        self.assertIn("not the service account's alone", self.fleet.grant(1401))
+        self.assign(mode=0o600)
+        self.dir.chmod(0o777)
+        self.assertIn("not the service account's alone", self.fleet.grant(1401))
+        self.dir.chmod(0o700)
+        self.assertEqual(self.fleet.grant(1401)[1], ["myapp"])
+
+    def test_a_link_is_not_followed(self):
+        real = self.assign(name="elsewhere")
+        (self.dir / "worker-1.json").symlink_to(real)
+        self.assertTrue(self.fleet.grant(1401).startswith("no assignment"))
+
+    def test_without_a_directory_a_worker_has_no_work(self):
+        d = doc()
+        d["machines"]["box"]["workers"] = 1
+        f = self.td.Fleet(d, getpwnam=self.uids.__getitem__)
+        self.assertTrue(f.grant(1401).startswith("no assignment"))
+
+    def test_a_bot_named_like_a_worker_stays_a_bot(self):
+        d = doc()
+        d["machines"]["box"]["workers"] = 1
+        d["projects"]["myapp"]["dev"] = {"name": "worker-1"}
+        f = self.td.Fleet(d, getpwnam=self.uids.__getitem__, assignments=self.dir)
+        self.assertEqual(f.grant(1401)[:2], ("example-fleet-dev", ["myapp"]))
+
+    def test_the_answer_carries_the_assignments_token(self):
+        self.td.jwt = lambda keys, slug: "jwt"
+        api = FakeApi()
+        minter = self.td.Minter(self.tmp.name, api=api, now=lambda: 0)
+        self.assertTrue(self.td.answer(self.fleet, minter, 1401, {})["error"].startswith("no assignment"))
+        self.assertEqual(api.calls, [])
+        self.assign(role="test")
+        self.assertIn("token", self.td.answer(self.fleet, minter, 1401, {"app": "dev"}))
+        body = json.loads(next(c for c in api.calls if c[0] == "POST")[2])
+        self.assertEqual((body["repositories"], body["permissions"]["contents"]), (["myapp"], "read"))
+
+
 class FakeApi:
     def __init__(self):
         self.calls = []

@@ -120,6 +120,17 @@ class FakeSystemctl:
         return ""
 
 
+class WorkerPoolTests(unittest.TestCase):
+    def test_workers_is_a_count_on_a_bots_machine(self):
+        base = SOLO.read_text()
+        at = 'scratch_root = "/data"'
+        self.assertEqual(errors(base.replace(at, at + "\nworkers = 2")), [])
+        self.assertEqual(errors(base.replace(at, at + "\nworkers = 0")), [])
+        for bad in ("-1", '"two"', "true", "1.5"):
+            e = errors(base.replace(at, at + f"\nworkers = {bad}"))
+            self.assertTrue(any("machines.box.workers" in x for x in e), (bad, e))
+
+
 class ReviewerRoundsTests(unittest.TestCase):
     def test_reviewer_units_and_timers(self):
         _, doc = model.load(SOLO)
