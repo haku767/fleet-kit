@@ -44,7 +44,10 @@ serve it. No bot holds a key. A machine's **worker pool** (`workers = n` in `[ma
 the accounts `worker-1` to `worker-n`) has no project of its own: a worker gets the token of its
 **assignment**, the file `/var/lib/fleet/assignments/<worker>.json` (worker, project, role
 `dev`, `review`, `test` or `deploy`, the time), which only the service's account writes, and
-nothing without one. `uid` on a bot, guard, agent or the reviewer pins its
+nothing without one. A project of kind `pool` has no bot of its own: the **dispatcher**
+(`fleet-dispatch`, a timer under the service's account) looks at such projects every five
+minutes and gives a free worker a project and a role, `worker-round` in the worker's account
+asks for it and runs that round once ([docs/pool.md](docs/pool.md)). `uid` on a bot, guard, agent or the reviewer pins its
 Unix uid, and `machines/<m>/fleet.json` from `fleet render` hands a machine whose
 configuration is code (`family = "nixos"`) its accounts, timers and lists as data.
 
@@ -84,7 +87,7 @@ or `pip install -e .` for the `fleet` command. Tests: `python3 -m unittest disco
 - `src/fleet_kit/doctor.py`: the GitHub checks, one Finding each; a fake `gh` in the tests.
 - `src/fleet_kit/machine.py`: the machine checks, the same Finding; a temporary root, a fake `systemctl` and fake owners in the tests, so they run without root.
 - `src/fleet_kit/accounts.py`: `fleet apply accounts` and `fleet apply inbox`; every system command goes through one function, which the tests record.
-- `src/fleet_kit/rounds.py`: `fleet apply rounds`; `src/fleet_kit/data/`: `bot-round`, `bot-review`, `fleet-token`, the token service `fleet-tokend` with its unit, and the template units the kit ships (the four per-bot ones and `bot-review-for@` for the reviewer) (MIT; from haku's dotfiles, where they ran since 2026-10-07). What is a fleet's own in them comes from the `.conf`: `owner`, `guard`, `agents_dir`, the `[defaults.round]`/`[defaults.review]` knobs; a `.conf` without those lines runs with the values haku's fleet had.
+- `src/fleet_kit/rounds.py`: `fleet apply rounds`; `src/fleet_kit/data/`: `bot-round`, `bot-review`, `fleet-token`, the token service `fleet-tokend` with its unit, and the template units the kit ships (the four per-bot ones and `bot-review-for@` for the reviewer), for a worker pool the dispatcher `fleet-dispatch` and `worker-round` with their units (MIT; from haku's dotfiles, where they ran since 2026-10-07). What is a fleet's own in them comes from the `.conf`: `owner`, `guard`, `agents_dir`, the `[defaults.round]`/`[defaults.review]` knobs; a `.conf` without those lines runs with the values haku's fleet had.
 - `src/fleet_kit/data/fleet-box`: the container a bot builds and tests in ([docs/box.md](docs/box.md)): the clone writable, nothing else of the account, the account's own network; not installed by `apply rounds` yet and not yet used by the rounds.
 - `src/fleet_kit/labels.py`, `ruleset.py`: what a repository should have, the comparison, the writes; `github.py` runs `gh api`.
 - `src/fleet_kit/page.py`: `fleet apply kit` and `fleet apply page`; `data/fleet-collect.service` and `.timer` are the unit templates; a trial root and a fake `systemctl` in the tests.

@@ -1,0 +1,82 @@
+#!/bin/sh
+# worker-round: what a worker of the pool does when its timer fires (fleet-kit). Runs as the
+# worker, from worker-round@<worker>.timer, root-owned like bot-round:
+#   worker-round            ask the token service for this account's assignment; none: end, nothing
+#                           runs and no model is called. One: the round of that role for that
+#                           project, `bot-round --project <p>` (dev) or `bot-review --project <p>`
+#                           (review), once per assignment
+#   worker-round status     the assignment, and the last one this account worked on
+# A worker has no project of its own: the dispatcher (fleet-dispatch, the token service's
+# account) writes who gets what, the token service gives this account the token of that project
+# in that role and tells it the assignment (the file itself is not readable here). An assignment
+# is one round: when the round has ended, this script says so in
+# <agents_dir>/status/<worker>-worker.json, the dispatcher takes the assignment back at its next
+# look and hands out what is there then. The same assignment is never worked twice: the timer
+# may fire again before the dispatcher looked.
+set -eu
+export PATH="/usr/local/bin:/usr/bin${PATH:+:$PATH}"
+me=$(id -un)
+HOME=$(getent passwd "$me" | cut -d: -f6)
+export HOME USER=$me LOGNAME=$me
+export PATH="$HOME/.local/bin:$PATH"
+[ -r /etc/fleet/proxy.sh ] && . /etc/fleet/proxy.sh
+done_file=$HOME/.cache/fleet/assignment   # the assignment this account worked on last
+
+if [ "${1:-}" = status ]; then
+  fleet-token assignment 2>&1 || true
+  [ -f "$done_file" ] && echo "last worked on: $(cat "$done_file")"
+  exit 0
+fi
+[ $# -eq 0 ] || { echo "usage: worker-round [status]" >&2; exit 2; }
+
+# no work, no round: a worker that has nothing does nothing
+a=$(fleet-token assignment 2>/dev/null) || exit 0
+# shellcheck disable=SC2086  # three words: project, role, since
+set -- $a
+project=${1:-} role=${2:-} since=${3:-}
+case $project in ""|*[!A-Za-z0-9_-]*) echo "worker-round: the assignment names no project ($a)" >&2; exit 2 ;; esac
+[ "$(cat "$done_file" 2>/dev/null)" != "$a" ] || exit 0   # worked already; the dispatcher's turn
+
+conf_ok() {   # as in bot-round: root's, not writable by group or others, same for its directory
+  for f in "$1" "${1%/*}"; do
+    [ "$(stat -L -c %u "$f" 2>/dev/null)" = 0 ] || return 1
+    case $(stat -L -c %A "$f") in ?????w*|????????w*) return 1 ;; esac
+  done
+}
+# where the status files are: the project's conf for this role says it (the rounds read the same file)
+agents_dir=/srv/agents
+conf=/etc/fleet/bots/$me.$project.$role.conf
+if [ -f "$conf" ] && conf_ok "$conf"; then
+  agents_dir=$(sh -c '. "$1"; printf %s "${agents_dir:-/srv/agents}"' sh "$conf")
+fi
+status=$agents_dir/status/$me-worker.json
+started=$(date -u +%FT%TZ) outcome=running rc=
+status_write() {   # status_write [ended]: the dispatcher reads this to know the round is over
+  [ -d "$agents_dir/status" ] || return 0
+  jq -n --arg worker "$me" --arg project "$project" --arg role "$role" --arg since "$since" --arg started "$started" \
+     --arg ended "${1:-}" --arg outcome "$outcome" --arg rc "$rc" \
+     '{worker:$worker,project:$project,role:$role,since:$since,started:$started,outcome:$outcome}
+      + (if $ended == "" then {} else {ended:$ended,rc:$rc} end)' > "$status.tmp" 2>/dev/null && mv -f "$status.tmp" "$status" || true
+}
+finish() {
+  rc=$?
+  # the round's own word on how it went (its status file), when it got that far
+  case $role in
+  dev) f=$agents_dir/status/$me-round.json ;;
+  *) f=$agents_dir/status/$me-$project-review.json ;;
+  esac
+  o=$(jq -r --arg t "$started" 'select(.started >= $t) | .outcome // empty' "$f" 2>/dev/null || true)
+  if [ -n "$o" ] && [ "$o" != running ]; then outcome=$o; else outcome=failed; fi
+  status_write "$(date -u +%FT%TZ)"
+}
+mkdir -p "${done_file%/*}"
+printf '%s\n' "$a" > "$done_file"
+status_write; trap finish EXIT
+# git and gh act as the App of this role (the dev App writes, the review App reviews): the
+# token service answers by the assignment, so the identity follows it
+fleet-token setup >/dev/null
+case $role in
+dev) bot-round --project "$project" ;;
+review) bot-review --project "$project" ;;
+*) echo "worker-round: no round for the role $role yet ($project)" >&2; exit 3 ;;
+esac

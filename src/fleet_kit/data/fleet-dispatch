@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""fleet-dispatch: hands the pool's work out (fleet-kit). One look, from fleet-dispatch.timer,
+under the token service's account: which projects of kind pool have work, which workers of
+this machine's pool are free, who gets what. It reads GitHub and writes nothing there: no
+label, no comment. It calls no model. What it writes is the assignment, a file per worker,
+
+  <assignments>/<worker>.json   {"worker": "worker-1", "project": "myapp", "role": "dev", "since": "2026-01-31T12:00:00Z"}
+
+which the token service reads: the worker gets the token of that project in that role and no
+other (fleet-tokend), and `worker-round` in the worker's account asks for it and runs the round.
+
+  fleet-dispatch [--file /etc/fleet/fleet.toml] [--socket /run/fleet/token.sock] [--machine <this host>]
+                 [--assignments /var/lib/fleet/assignments] [--state /var/lib/fleet/dispatch.json] [--dry-run]
+
+An assignment is one round. The worker writes <agents_dir>/status/<worker>-worker.json when it
+starts on an assignment and when the round has ended; a look takes back what has ended (the
+file goes, the token with it), what nobody finished within [defaults.dispatch] stale (3h) and
+what the file no longer has (a project paused or gone, a worker beyond the pool's size). Then
+the free workers get the work that is there:
+
+  review  a pull request of the dev App that closes an issue, no draft, checks not running, and
+          no approval or change request of the review App on its head
+  dev     an open `ready` issue without `live` or `needs-haku` that no open pull request closes
+          (build), or a pull request of the dev App whose checks fail or whose latest review on
+          the head asks for changes (fix)
+
+One worker per project and role, review before dev, the project that waited longest first. A
+worker that had the project in that role last gets it again when it is free (its clone, its
+worktrees and what it knows of the pull requests are there); a review goes to another worker
+than the one that built last, when one is free. Work whose round changed nothing is not handed
+out again until GitHub shows something new: every demand has a signature (the issues, the
+heads, the checks, the reviews), and with the signature unchanged only a round that could not
+work (offline, not signed in, a first attempt without a pull request) is tried again. The
+rounds decide the rest themselves (who set `ready`, how many reviews a pull request had): when
+they find nothing to do, they end idle without a model call.
+
+State: --state (who had what last, the signatures), the service account's; a summary for the
+page and the owner in <agents_dir>/status/dispatch.json. Exit 0 also when GitHub does not
+answer for a project: it gets no new work in this look, the others do.
+"""
+import hashlib, json, os, socket, sys, tempfile, time, tomllib, urllib.error, urllib.request
+from pathlib import Path
+
+API = "https://api.github.com/graphql"
+SINCE = "%Y-%m-%dT%H:%M:%SZ"
+ROLES = ("review", "dev")                                 # the order work is handed out in
+AGAIN = {None, "offline", "retry", "not-signed-in", "unposted", "stale", "failed"}   # outcomes after which unchanged work is tried again
+READY, LIVE, DECIDE = "ready", "live", "needs-haku"       # the labels bot-round goes by
+QUERY = """query($o:String!,$n:String!){repository(owner:$o,name:$n){
+ issues(states:OPEN,labels:["%s"],first:100){nodes{number labels(first:30){nodes{name}}}}
+ pullRequests(states:OPEN,first:50){nodes{number isDraft headRefOid author{login}
+  closingIssuesReferences(first:10){nodes{number labels(first:30){nodes{name}}}}
+  reviews(last:50){nodes{databaseId state author{login} commit{oid}}}
+  commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}""" % READY
+
+
+def seconds(span, default):
+    """'5m', '3h', '90s', '1d' -> seconds."""
+    s = str(span or "").strip()
+    units = {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+    for u in ("ms", "s", "m", "h", "d", "w"):
+        if s.endswith(u) and s[:-len(u)].isdigit():
+            return int(int(s[:-len(u)]) * units[u])
+    return int(s) if s.isdigit() else default
+
+
+def now_iso(t=None):
+    return time.strftime(SINCE, time.gmtime(time.time() if t is None else t))
+
+
+def epoch(iso):
+    import calendar
+    try:
+        return calendar.timegm(time.strptime(iso, SINCE))
+    except (TypeError, ValueError):
+        return None
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_json(path, data, mode):
+    """Atomically, with `mode`: a reader sees the old file or the new one, never half of one."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".dispatch-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=1)
+            f.write("\n")
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def ask_service(path, request):
+    """One request to the token service (fleet-tokend), its answer as a dict."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(90)
+        s.connect(path)
+        s.sendall((json.dumps(request) + "\n").encode())
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    return json.loads(data or b"{}")
+
+
+def graphql(token, owner, name):
+    req = urllib.request.Request(API, method="POST", data=json.dumps({"query": QUERY, "variables": {"o": owner, "n": name}}).encode(),
+                                 headers={"Authorization": f"token {token}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        d = json.load(r)
+    if d.get("errors") or not (d.get("data") or {}).get("repository"):
+        raise ValueError(str(d.get("errors") or "no such repository for this token")[:200])
+    return d["data"]["repository"]
+
+
+class Pool:
+    """The file's side: this machine's workers, the projects of its pool, the Apps' logins."""
+
+    def __init__(self, doc, machine):
+        self.doc = doc
+        self.machine = machine
+        self.owner = (doc.get("fleet") or {}).get("owner", "")
+        self.apps = doc.get("apps") or {}
+        self.agents_dir = (doc.get("fleet") or {}).get("agents_dir", "/srv/agents")
+        machines = doc.get("machines") or {}
+        m = machines.get(machine) or {}
+        n = m.get("workers")
+        self.workers = [f"worker-{i}" for i in range(1, n + 1)] if isinstance(n, int) and not isinstance(n, bool) else []
+        bots = [k for k, v in machines.items() if isinstance(v, dict) and v.get("role") == "bots"]
+        self.projects = {}   # the pool's projects here that may get work
+        for pn, p in (doc.get("projects") or {}).items():
+            if isinstance(p, dict) and p.get("kind") == "pool" and not p.get("paused") and "/" in str(p.get("repo", "")) \
+                    and (p.get("machine") or (bots[0] if bots else None)) == machine:
+                self.projects[pn] = p
+        d = (doc.get("defaults") or {}).get("dispatch") or {}
+        self.stale = seconds(d.get("stale"), 3 * 3600)
+
+    def app_of(self, project):
+        """(the name to ask the token service with, the dev App's login, the review App's login)
+        for a project: the fleet's two Apps, or the one App of a repository under another owner."""
+        owner = self.projects[project]["repo"].split("/", 1)[0]
+        if owner.lower() == self.owner.lower():
+            return None, self.apps.get("dev"), self.apps.get("review")
+        for name, a in self.apps.items():
+            if isinstance(a, dict) and str(a.get("owner", "")).lower() == owner.lower():
+                return name, a.get("slug"), a.get("slug")
+        return None, None, None
+
+
+def checks_of(pr):
+    """green, red, pending or none: the head commit's rollup."""
+    nodes = ((pr.get("commits") or {}).get("nodes") or [])
+    state = (((nodes[-1] if nodes else {}).get("commit") or {}).get("statusCheckRollup") or {}).get("state")
+    return {"SUCCESS": "green", "FAILURE": "red", "ERROR": "red", "PENDING": "pending", "EXPECTED": "pending"}.get(state, "none")
+
+
+def demand(repo, dev_app, review_app):
+    """{role: items} for one repository as GitHub shows it; an item is a list that names the
+    work and what a round would change about it (the signature is made of the items)."""
+    names = lambda node: {l["name"] for l in ((node.get("labels") or {}).get("nodes") or [])}
+    prs = (repo.get("pullRequests") or {}).get("nodes") or []
+    closed_by_pr = {i["number"] for pr in prs for i in ((pr.get("closingIssuesReferences") or {}).get("nodes") or [])}
+    out = {"review": [], "dev": []}
+    for i in sorted((repo.get("issues") or {}).get("nodes") or [], key=lambda i: i["number"]):
+        if not names(i) & {LIVE, DECIDE} and i["number"] not in closed_by_pr:
+            out["dev"].append(["build", i["number"]])
+    for pr in sorted(prs, key=lambda pr: pr["number"]):
+        if ((pr.get("author") or {}).get("login") or "") != dev_app:
+            continue
+        closes = (pr.get("closingIssuesReferences") or {}).get("nodes") or []
+        if any(DECIDE in names(i) for i in closes):
+            continue   # a round stopped here and marked it: the owner's turn
+        head, checks = pr.get("headRefOid", ""), checks_of(pr)
+        reviews = [r for r in ((pr.get("reviews") or {}).get("nodes") or [])
+                   if ((r.get("author") or {}).get("login") or "") == review_app]
+        on_head = [r for r in reviews if ((r.get("commit") or {}).get("oid")) == head]
+        final = [r for r in on_head if r.get("state") in ("APPROVED", "CHANGES_REQUESTED")]
+        last = final[-1] if final else None
+        if checks == "red" or (last and last["state"] == "CHANGES_REQUESTED"):
+            out["dev"].append(["fix", pr["number"], head, checks, last["databaseId"] if last else 0])
+        if not pr.get("isDraft") and closes and checks != "pending" and not final:
+            out["review"].append(["review", pr["number"], head, checks, on_head[-1]["databaseId"] if on_head else 0])
+    return out
+
+
+def signature(items):
+    return hashlib.sha1(json.dumps(items, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def assignments_in(directory, workers):
+    """{worker: assignment} for the files that are there; a file of a worker beyond the pool, or
+    one that is no assignment, maps to None (it is taken back)."""
+    out = {}
+    try:
+        names = sorted(os.listdir(directory))
+    except OSError:
+        return out
+    for fn in names:
+        if not fn.endswith(".json") or fn.startswith("."):
+            continue
+        w = fn[:-5]
+        a = read_json(os.path.join(directory, fn))
+        ok = a and w in workers and a.get("worker") == w and isinstance(a.get("project"), str) \
+            and a.get("role") in ROLES and epoch(a.get("since")) is not None
+        out[w] = a if ok else None
+    return out
+
+
+def look(pool, assignments_dir, state, fetch, status_of, now=None, dry_run=False, say=print):
+    """One look. `fetch(project)` gives the repository as the query returns it (it raises when
+    GitHub does not answer), `status_of(worker)` the worker's status file as a dict or None.
+    Returns (assignments after the look, the state to keep, the summary)."""
+    now = time.time() if now is None else now
+    held = assignments_in(assignments_dir, pool.workers)
+    last = dict(state.get("last") or {})       # "<project>/<role>": {worker, outcome, signature, at}
+    notes = []
+
+    def take_back(w, why, outcome=None):
+        a = held.pop(w)
+        say(f"{w}: taken back ({why})" + (f": {a['project']} {a['role']}" if a else ""))
+        if a:
+            key = f"{a['project']}/{a['role']}"
+            last[key] = dict(last.get(key) or {}, worker=w, outcome=outcome, at=now_iso(now))
+        if not dry_run:
+            try:
+                os.unlink(os.path.join(assignments_dir, f"{w}.json"))
+            except FileNotFoundError:
+                pass
+
+    # 1. what has ended, what nobody finished, what the file no longer has
+    for w, a in sorted(held.items()):
+        if a is None:
+            take_back(w, "no assignment of this pool")
+            continue
+        st = status_of(w) or {}
+        mine = st.get("since") == a["since"] and st.get("project") == a["project"] and st.get("role") == a["role"]
+        if mine and st.get("ended"):
+            take_back(w, f"round ended {st.get('outcome') or '?'}", st.get("outcome") or "failed")
+        elif a["project"] not in pool.projects:
+            take_back(w, "the project is not in the pool any more, or paused", "stale")
+        elif now - epoch(a["since"]) > pool.stale:
+            take_back(w, f"no round ended within {pool.stale // 60} min", "stale")
+
+    # 2. the work GitHub shows, per project and role
+    waiting = []
+    for pn in pool.projects:
+        _, dev_app, review_app = pool.app_of(pn)
+        if not dev_app or not review_app:
+            notes.append(f"{pn}: no App for its owner in [apps]")
+            continue
+        try:
+            d = demand(fetch(pn), dev_app, review_app)
+        except (urllib.error.URLError, OSError, ValueError, KeyError, TimeoutError) as e:
+            notes.append(f"{pn}: GitHub did not answer ({str(e)[:160]}); no new work for it in this look")
+            continue
+        for role in ROLES:
+            if not d[role] or any(a["project"] == pn and a["role"] == role for a in held.values()):
+                continue
+            sig, key = signature(d[role]), f"{pn}/{role}"
+            before = last.get(key) or {}
+            if before.get("signature") == sig and before.get("outcome") not in AGAIN:
+                notes.append(f"{pn} {role}: nothing new since the round that ended {before.get('outcome')}")
+                continue
+            waiting.append({"project": pn, "role": role, "items": d[role], "signature": sig})
+
+    # 3. hand out: review before dev, the pair that was served longest ago first
+    waiting.sort(key=lambda x: (ROLES.index(x["role"]), (last.get(f"{x['project']}/{x['role']}") or {}).get("at") or "", x["project"]))
+    free = [w for w in pool.workers if w not in held]
+    left = []
+    for x in waiting:
+        key = f"{x['project']}/{x['role']}"
+        if not free:
+            left.append(x)
+            continue
+        same = (last.get(key) or {}).get("worker")
+        builder = (last.get(f"{x['project']}/dev") or {}).get("worker") if x["role"] == "review" else None
+        others = [w for w in free if w != builder] or free
+        w = same if same in others else others[0]
+        free.remove(w)
+        a = {"worker": w, "project": x["project"], "role": x["role"], "since": now_iso(now)}
+        held[w] = a
+        last[key] = {"worker": w, "outcome": None, "signature": x["signature"], "at": now_iso(now)}
+        say(f"{w}: {x['project']} {x['role']} ({', '.join(' '.join(str(v) for v in i[:2]) for i in x['items'])})")
+        if not dry_run:
+            write_json(os.path.join(assignments_dir, f"{w}.json"), a, 0o600)
+    for n in notes:
+        say(n)
+    summary = {"at": now_iso(now), "machine": pool.machine,
+               "workers": {w: ({k: held[w][k] for k in ("project", "role", "since")} if held.get(w) else None) for w in pool.workers},
+               "waiting": [{"project": x["project"], "role": x["role"], "items": len(x["items"])} for x in left],
+               "notes": notes}
+    return held, {"last": last}, summary
+
+
+def main(argv):
+    file, sock, machine = "/etc/fleet/fleet.toml", "/run/fleet/token.sock", os.uname().nodename
+    assignments, state_path, dry_run = "/var/lib/fleet/assignments", "/var/lib/fleet/dispatch.json", False
+    it = iter(argv)
+    for a in it:
+        if a == "--file":
+            file = next(it)
+        elif a == "--socket":
+            sock = next(it)
+        elif a == "--machine":
+            machine = next(it)
+        elif a == "--assignments":
+            assignments = next(it)
+        elif a == "--state":
+            state_path = next(it)
+        elif a == "--dry-run":
+            dry_run = True
+        else:
+            sys.exit(__doc__)
+    with open(file, "rb") as f:
+        doc = tomllib.load(f)
+    pool = Pool(doc, machine)
+    if not pool.workers:
+        print(f"fleet-dispatch: {machine} has no worker pool in {file} (workers = <n>), nothing to hand out")
+        return 0
+    tokens = {}
+
+    def fetch(project):
+        app = pool.app_of(project)[0]
+        if app not in tokens:
+            answer = ask_service(sock, {"app": app, "scope": "read"})
+            if "token" not in answer:
+                raise ValueError(f"the token service says: {answer.get('error')}")
+            tokens[app] = answer["token"]
+        owner, name = pool.projects[project]["repo"].split("/", 1)
+        return graphql(tokens[app], owner, name)
+
+    status_dir = Path(pool.agents_dir) / "status"
+    held, state, summary = look(pool, assignments, read_json(state_path) or {}, fetch,
+                                lambda w: read_json(status_dir / f"{w}-worker.json"), dry_run=dry_run,
+                                say=lambda line: print(("would: " if dry_run else "") + line))
+    busy = sum(1 for w in pool.workers if held.get(w))
+    print(f"fleet-dispatch: {busy} of {len(pool.workers)} workers have work, {len(summary['waiting'])} waiting, "
+          f"{len(pool.projects)} projects in the pool" + (" (dry run)" if dry_run else ""))
+    if not dry_run:
+        write_json(state_path, state, 0o600)
+        try:   # for the page and the owner; the status directory is the agents group's
+            write_json(status_dir / "dispatch.json", summary, 0o644)
+        except OSError as e:
+            print(f"fleet-dispatch: {status_dir}/dispatch.json not written ({e.strerror})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

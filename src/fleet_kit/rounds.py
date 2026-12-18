@@ -7,7 +7,9 @@ timer, one instance per reviewed project; with [apps] the token service `fleet-t
 unit, enabled, started with --start once the keys are in place), makes `agents_dir/status` (the status files, setgid,
 group of `agents_dir`) and each bot's `work/` or `review/` and `log/` (750, the bot's), then
 `systemctl daemon-reload`, enables the timers of the bots of this machine and disables the
-timers of a paused project. It starts nothing: the first round is the owner's `systemctl start`
+timers of a paused project. With a worker pool on the machine (`workers = n`): `worker-round`
+and its units, a timer per worker, each worker's `work/`, `review/` and `log/`, and the dispatcher
+`fleet-dispatch` with its timer under the token service's account. It starts nothing: the first round is the owner's `systemctl start`
 (the pull request says why), or `--start` here. Idempotent, `--dry-run` says what would change.
 A NixOS machine gets nothing from this: its module takes the rendered files.
 
@@ -29,6 +31,8 @@ SCRIPTS = ("bot-round", "bot-review", "fleet-token")
 TOKEND = ("fleet-tokend", "fleet-tokend.service")   # the token service, with [apps] in the file; account `fleet`
 UNITS = ("bot-round@.service", "bot-round@.timer", "bot-review@.service", "bot-review@.timer")
 REVIEWER_UNITS = ("bot-review-for@.service", "bot-review-for@.timer")   # the fleet's reviewer, one instance per project
+POOL_SCRIPTS = ("worker-round", "fleet-dispatch")   # a machine with a worker pool
+POOL_UNITS = ("worker-round@.service", "worker-round@.timer", "fleet-dispatch.service", "fleet-dispatch.timer")
 BIN_DIR = "/usr/local/bin"
 UNIT_DIR = "/etc/systemd/system"
 
@@ -139,6 +143,14 @@ def apply(doc, machine, root="/", dry_run=False, systemctl=None, start=False):
         for u in REVIEWER_UNITS:
             out.append((t.install_text(f"{UNIT_DIR}/{u}", data(u).replace("{home_root}", home_root).replace("{reviewer}", rv.account), 0o644),
                         f"{UNIT_DIR}/{u}"))
+    workers = fl.workers(machine)
+    if workers:
+        every = fl.dispatch()["every"]
+        for s in POOL_SCRIPTS:
+            out.append((t.install_text(f"{BIN_DIR}/{s}", data(s), 0o755), f"{BIN_DIR}/{s}"))
+        for u in POOL_UNITS:
+            text = data(u).replace("{home_root}", home_root).replace("{agents_dir}", agents_dir).replace("{every}", every)
+            out.append((t.install_text(f"{UNIT_DIR}/{u}", text, 0o644), f"{UNIT_DIR}/{u}"))
     out.append((t.ensure_dir(f"{agents_dir}/status", 0o2775, "root", group_of(t, agents_dir)), f"{agents_dir}/status"))
     mine = [(p, kind, b, acct) for pname, p, kind, b, acct, bm in fl.bots() if bm == machine]
     t.systemctl("daemon-reload")
@@ -196,6 +208,27 @@ def apply(doc, machine, root="/", dry_run=False, systemctl=None, start=False):
                 if st.get("UnitFileState") == "enabled" or st.get("ActiveState") == "active":
                     t.systemctl("disable", "--now", unit)
                     out.append(("disabled", f"{unit} (not reviewed any more)"))
+    # the pool: every worker's directories and timer, then the dispatcher's timer
+    for wk in workers:
+        home, _ = fl.paths(machine, wk)
+        try:
+            pwd.getpwnam(wk)
+        except KeyError:
+            if t.root == Path("/"):
+                out.append(("missing", f"account {wk}: no user, no directories, no timer (fleet apply accounts)"))
+                continue
+        for d in ("work", "review", "log"):
+            out.append((t.ensure_dir(f"{home}/{d}", 0o750, wk, wk), f"{home}/{d}"))
+    for unit in [f"worker-round@{wk}.timer" for wk in workers] + (["fleet-dispatch.timer"] if workers else []):
+        st = t.unit_state(unit)
+        if st.get("UnitFileState") != "enabled":
+            t.systemctl("enable", unit)
+            out.append(("enabled", unit))
+        else:
+            out.append(("kept", f"{unit} enabled"))
+        if start and st.get("ActiveState") != "active":
+            t.systemctl("start", unit)
+            out.append(("started", unit))
     for p, kind, b, acct in mine:
         home, _ = fl.paths(machine, acct)
         try:

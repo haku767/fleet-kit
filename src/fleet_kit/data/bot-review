@@ -3,7 +3,8 @@
 # PLANS 7, stage 4, 2026-10-11; in the kit since PLANS 13 stage 4). Runs as the plan
 # bot, from bot-review@<bot>.timer (`fleet apply rounds` installs script and units, root-owned):
 #   bot-review              one round: review the next open pull request of the project's dev bot
-#   bot-review --project <p> the same as the fleet's reviewer for project <p> (conf <account>.<p>.conf)
+#   bot-review --project <p> the same as the fleet's reviewer for project <p> (conf <account>.<p>.conf),
+#                           or as a worker of the pool (worker-round starts it; conf <account>.<p>.review.conf)
 #   bot-review status       which pull requests the rounds reviewed, how often, with what verdict
 #   bot-review drop <pr>    forget pull request <pr>: the next round may review it again
 #   bot-review get <path>   GET on the GitHub API below repos/<repo>/ (what a review may read)
@@ -57,6 +58,8 @@ case ${1:-} in
   for_project=$2; shift 2 ;;
 esac
 conf=/etc/fleet/bots/$me${for_project:+.$for_project}.conf
+# a worker of the pool has a conf per project and role
+[ -z "$for_project" ] || [ ! -f "/etc/fleet/bots/$me.$for_project.review.conf" ] || conf=/etc/fleet/bots/$me.$for_project.review.conf
 [ -f "$conf" ] || { echo "bot-review: no $conf: this account is not a plan bot or the reviewer in fleet.toml, or fleet apply conf has not run" >&2; exit 2; }
 conf_ok "$conf" || { echo "bot-review: $conf is not root's or is writable by others, not sourcing it" >&2; exit 2; }
 . "$conf"

@@ -1,0 +1,11 @@
+[Unit]
+Description=the fleet's dispatcher: a look every {every} (fleet-kit)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec={every}
+AccuracySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

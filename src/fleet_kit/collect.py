@@ -125,7 +125,7 @@ def config(doc, machine=None, out=None, fleet_token=None):
     labels = dict(LABEL_ROLES, **{k: v for k, v in (page.get("labels") or {}).items() if isinstance(v, str)})
     projects = [(p.get("repo", ""), p.get("repo", "").rsplit("/", 1)[-1]) for p in fl.projects.values()]
     short = {pn: p.get("repo", "").rsplit("/", 1)[-1] for pn, p in fl.projects.items()}
-    bots, botless = [], [pn for pn, p in fl.projects.items() if not any(isinstance(p.get(k), dict) for k in ("plan", "dev"))]
+    bots, botless = [], [pn for pn, p in fl.projects.items() if not any(isinstance(p.get(k), dict) for k in ("plan", "dev")) and p.get("kind") != "pool"]
     for pname, p in fl.projects.items():
         for kind in ("dev", "plan"):   # dev first, as the page's cards have it
             b = p.get(kind)
