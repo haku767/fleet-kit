@@ -1,0 +1,18 @@
+[Unit]
+Description=the pool's worker %i: the round of its assignment, if it has one (fleet-kit)
+Documentation=https://github.com/haku767/fleet-kit
+ConditionPathExists={home_root}/%i/.local/bin/claude
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=%i
+WorkingDirectory={home_root}/%i
+# worker-round asks the token service what the dispatcher gave this account and runs bot-round
+# or bot-review for that project; without an assignment it ends at once, no model is called
+EnvironmentFile=-/etc/default/bot-round
+EnvironmentFile=-/etc/default/bot-review
+ExecStart=/usr/local/bin/worker-round
+TimeoutStartSec=2h30m
+Nice=10

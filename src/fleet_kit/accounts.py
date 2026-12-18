@@ -1,6 +1,6 @@
 """`fleet apply accounts` and `fleet apply inbox`: the Unix side of a bots machine (arch family).
 
-accounts: the agents directory and its group; for every bot of this machine (the fleet's reviewer too), every guard
+accounts: the agents directory and its group; for every bot of this machine (the fleet's reviewer and the workers of the pool too), every guard
 whose courier delivers here and every agent whose `account` is its own name, a Unix account (`useradd`, home `home_root/<account>` 750, in
 the agents group, linger on, `~/agents` a link to the agents directory); for a dev bot its
 scratch directory `scratch_root/<account>` and podman's `storage.conf` pointing its images
@@ -211,6 +211,10 @@ def apply_accounts(doc, machine, root="/", dry_run=False, run=None, user_exists=
         accounts.append(("review", fl.reviewer.account))
         if isinstance(fl.reviewer_dict().get("uid"), int):
             uids[fl.reviewer.account] = fl.reviewer_dict()["uid"]
+    for wk in fl.workers(machine):   # the pool: accounts like a dev bot's (they build), without a project of their own
+        accounts.append(("worker", wk))
+        if fl.worker_uid(machine, wk) is not None:
+            uids[wk] = fl.worker_uid(machine, wk)
     if fl.apps and not s.user("fleet"):   # the token service's account: a system account, no home of its own, no linger
         s.run("useradd", "--system", "--no-create-home", "--home-dir", "/var/lib/fleet", "--shell", "/usr/bin/nologin",
               "--comment", "fleet token service (fleet)", "fleet")
@@ -220,7 +224,7 @@ def apply_accounts(doc, machine, root="/", dry_run=False, run=None, user_exists=
         if not s.user(acct):
             s.run("useradd", "--create-home", "--home-dir", home, "--groups", GROUP, "--shell", "/bin/bash",
                   *(["--uid", str(uids[acct])] if acct in uids else []),
-                  "--comment", f"{kind if kind in ('guard', 'agent') else 'reviewer' if kind == 'review' else 'bot'} {acct} (fleet)", acct)
+                  "--comment", f"{kind if kind in ('guard', 'agent', 'worker') else 'reviewer' if kind == 'review' else 'bot'} {acct} (fleet)", acct)
             out.append(("added", f"account {acct}, home {home}"))
         out.append((s.ensure_dir(home, 0o750, acct, acct), f"{home} (750)"))
         if admin and s.user(admin):
@@ -229,7 +233,7 @@ def apply_accounts(doc, machine, root="/", dry_run=False, run=None, user_exists=
             s.run("loginctl", "enable-linger", acct)
             out.append(("added", f"linger for {acct}"))
         out.append((s.ensure_link(f"{home}/agents", agents_dir, acct), f"{home}/agents -> {agents_dir}"))
-        if kind == "dev":
+        if kind in ("dev", "worker"):
             out.append((s.ensure_dir(scratch, 0o750, acct, acct), f"{scratch} (750)"))
             out.append((s.ensure_dir(f"{home}/.config", 0o700, acct, acct), f"{home}/.config"))
             out.append((s.ensure_dir(f"{home}/.config/containers", 0o700, acct, acct), f"{home}/.config/containers"))
@@ -252,6 +256,12 @@ def inbox_owner(doc, fl, name, machine, here_accounts):
         if b["name"] == name:
             if bm == machine:
                 return acct
+            g = (machines.get(bm) or {}).get("guard")
+            return g if g in here_accounts else None
+    for bm in fl.bots_machines:   # a worker of a pool: its own where the pool is, else that machine's guard
+        if name in fl.workers(bm):
+            if bm == machine:
+                return name
             g = (machines.get(bm) or {}).get("guard")
             return g if g in here_accounts else None
     r = fl.reviewer
@@ -289,7 +299,9 @@ def apply_inbox(doc, machine, root="/", dry_run=False, run=None, user_exists=Non
     here = {acct for *_, acct, bm in fl.bots() if bm == machine} | set(couriers) | {g for g, gv in (doc.get("guards") or {}).items() if gv.get("machine") == machine}
     if fl.reviewer and fl.reviewer.machine == machine:
         here.add(fl.reviewer.account)
+    here |= set(fl.workers(machine))
     names = [b["name"] for *_, b, _a, _m in fl.bots()] + ([fl.reviewer.name] if fl.reviewer else []) \
+        + [wk for bm in fl.bots_machines for wk in fl.workers(bm)] \
         + sorted(doc.get("guards") or {}) + sorted(fl.agents)
     for name in names:
         owner = inbox_owner(doc, fl, name, machine, here)

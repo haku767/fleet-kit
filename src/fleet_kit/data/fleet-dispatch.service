@@ -1,0 +1,34 @@
+[Unit]
+Description=the fleet's dispatcher: hands the pool's work to its workers (fleet-kit)
+Documentation=https://github.com/haku767/fleet-kit
+After=network-online.target fleet-tokend.service
+Wants=network-online.target
+Requires=fleet-tokend.service
+ConditionPathExists=/etc/fleet/fleet.toml
+
+[Service]
+Type=oneshot
+# the token service's account: the only one that writes the assignments; it holds no key here,
+# its read-only token comes from the service like everyone's
+User=fleet
+Group=agents
+# the machine's outbound proxy for the calls to api.github.com, if it has one
+EnvironmentFile=-/etc/fleet/proxy.env
+ExecStart=/usr/local/bin/fleet-dispatch --file /etc/fleet/fleet.toml --socket /run/fleet/token.sock --assignments /var/lib/fleet/assignments --state /var/lib/fleet/dispatch.json
+TimeoutStartSec=5min
+# the token service's unit makes /var/lib/fleet and assignments/ (0700); this one writes there
+# and its summary into the status directory of the agents group
+ReadWritePaths=/var/lib/fleet {agents_dir}/status
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+SystemCallArchitectures=native

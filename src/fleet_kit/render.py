@@ -7,11 +7,15 @@
   (kind=dev) and bot-review (kind=plan) in place of their case blocks; the same variable
   names as those. `bots/<reviewer>.<project>.conf` (kind=review): what the fleet's reviewer
   reads for one project (`bot-review --project <project>`).
+  `bots/<worker>.<project>.dev.conf` and `.review.conf`: what a worker of the pool reads when
+  the dispatcher gave it that project in that role (`bot-round --project`, `bot-review
+  --project`, started by worker-round), one pair per worker and project of kind pool.
 - `machines/<machine>/fleet.json`: the machine's part of the fleet as data (accounts with
-  their uids and kinds, the timers, the courier's lists), for a machine whose configuration
-  is code and reads the fleet from one file instead of restating it.
+  their uids and kinds, the timers, the courier's lists, the pool and its dispatcher), for a
+  machine whose configuration is code and reads the fleet from one file instead of restating it.
 - `machines/<machine>/lists.sh`: the account lists the install scripts hold (`bots`, `ssh_bots`,
-  `round_bots`, `review_bots`, `paused_bots`) for every machine with role bots.
+  `round_bots`, `review_bots`, `paused_bots`, `workers`, `pool_projects`) for every machine with
+  role bots.
 - `machines/<machine>/courier.sh`: the courier's lists (`to_bots`, `from_bots`) for a machine
   with a courier.
 - `tables.json`: the page's tables (projects, bots, owner_app), the shape fleet-collect holds.
@@ -88,11 +92,32 @@ class Fleet:
                 if isinstance(b, dict) and b.get("name"):
                     yield pname, p, kind, b, b.get("account") or b["name"], self.machine_of(p, b)
 
-    def paths(self, machine, account):
+    def paths(self, machine, account, project=None):
+        """(home, scratch) of an account; with `project` a worker's scratch for that project (one
+        account builds several projects, each with its own caches)."""
         m = self.machines.get(machine) or {}
         home = f"{m.get('home_root', '/srv')}/{account}"
-        scratch = f"{m['scratch_root']}/{account}" if m.get("scratch_root") else home
-        return home, scratch
+        scratch = f"{m['scratch_root']}/{account}" if m.get("scratch_root") else (f"{home}/scratch" if project else home)
+        return home, f"{scratch}/{project}" if project else scratch
+
+    def workers(self, machine):
+        """The accounts of the machine's pool, worker-1 to worker-n."""
+        return model.workers(self.machines.get(machine) or {})
+
+    def pool_projects(self, machine=None):
+        """(project name, project) for every project of kind pool (on `machine`, when given): the
+        dispatcher hands them to the workers; a paused one is listed and gets no work."""
+        return [(pn, p) for pn, p in self.projects.items()
+                if p.get("kind") == "pool" and (machine is None or self.machine_of(p, {}) == machine)]
+
+    def worker_uid(self, machine, account):
+        base = (self.machines.get(machine) or {}).get("worker_uid")
+        return base + self.workers(machine).index(account) if isinstance(base, int) else None
+
+    def dispatch(self):
+        """[defaults.dispatch]: how often the dispatcher looks and the workers ask (every), and
+        after how long an assignment nobody finished is taken back (stale)."""
+        return dict(DISPATCH_DEFAULTS, **((self.doc.get("defaults") or {}).get("dispatch") or {}))
 
     def project_stacks(self, p):
         """(main stacks, add-on stacks); an add-on's test holds "{each}" and wraps the others' commands.
@@ -162,7 +187,7 @@ class Fleet:
                 out.append(f"Bash({i})")
         return " ".join(out)
 
-    def env(self, p, machine, account):
+    def env(self, p, machine, account, project=None):
         if "env" in p:
             env = dict(p["env"])
         else:
@@ -170,16 +195,16 @@ class Fleet:
             main, addons = self.project_stacks(p)
             for st in main + addons:
                 env.update(st.get("env") or {})
-        home, scratch = self.paths(machine, account)
+        home, scratch = self.paths(machine, account, project)
         return {k: v.replace("{scratch}", scratch).replace("{home}", home) for k, v in env.items()}
 
-    def box_args(self, p, machine, account):
+    def box_args(self, p, machine, account, project=None):
         """fleet-box's options for `bot-round box`, or "" without a box stack: the bot's scratch
         directory as the cache, and the round's environment by name (the conf exports the values)."""
         if not self.box_stacks(p):
             return ""
-        _, scratch = self.paths(machine, account)
-        return " ".join([f"--cache {scratch}"] + [f"-e {k}" for k in self.env(p, machine, account)])
+        _, scratch = self.paths(machine, account, project)
+        return " ".join([f"--cache {scratch}"] + [f"-e {k}" for k in self.env(p, machine, account, project)])
 
     def trusted(self, p):
         """Who may set `ready`: the owner, the fleet's reviewer, the project's plan bot, `ready_also`."""
@@ -207,13 +232,21 @@ ROUND_DEFAULTS = {"every": "20m", "max_worktrees": 2, "max_turns": 150, "budget_
                   "model_small": "claude-sonnet-5-5", "model_large": "claude-opus-5-5"}
 REVIEW_DEFAULTS = {"every": "20m", "max_per_pr": 3, "max_turns": 60, "budget_usd": 5,
                    "model_small": "claude-sonnet-5-5", "model_large": "claude-opus-5-5"}
+# the dispatcher: a look every five minutes; an assignment whose round has not ended after three
+# hours (a round's own limit is 2h30m) is taken back
+DISPATCH_DEFAULTS = {"every": "5m", "stale": "3h"}
+ASSIGNMENTS = "/var/lib/fleet/assignments"
+DISPATCH_STATE = "/var/lib/fleet/dispatch.json"
 
 
-def conf(fl, pname, p, kind, b, account, machine):
+def conf(fl, pname, p, kind, b, account, machine, worker=False):
+    """One .conf. `worker`: the account is a worker of the pool and the conf is its
+    <account>.<project>.<kind>.conf: the clone, the worktrees and the caches are per project."""
     repo = p.get("repo", "")
     home, _ = fl.paths(machine, account)
     m = fl.machines.get(machine) or {}
-    lines = [HEADER.format(account=f"{account}.{pname}" if kind == "review" else account, fleet=fl.fleet.get("name", "")).rstrip("\n")]
+    stem = f"{account}.{pname}.{kind}" if worker else f"{account}.{pname}" if kind == "review" else account
+    lines = [HEADER.format(account=stem, fleet=fl.fleet.get("name", "")).rstrip("\n")]
     common = [("kind", kind), ("project", pname), ("name", b["name"]), ("account", account),
               ("machine", machine or ""), ("paused", "yes" if p.get("paused") else "no"), ("repo", repo),
               ("dir", f"{home}/{repo.rsplit('/', 1)[-1]}"),
@@ -227,10 +260,10 @@ def conf(fl, pname, p, kind, b, account, machine):
         lines += [f"app={q(fl.app(b, 'dev'))}", f"trusted={q(fl.trusted(p))}", f"test_cmd={q(fl.test_cmd(p))}",
                   f"test_cmd_nix={q(fl.test_cmd_addon(p))}", f"allow={q(fl.allow(p))}"]
         if fl.box_stacks(p):
-            lines.append(f"box={q(fl.box_args(p, machine, account))}")
+            lines.append(f"box={q(fl.box_args(p, machine, account, pname if worker else None))}")
         knobs = dict(ROUND_DEFAULTS, **(defaults.get("round") or {}))
     else:   # plan (its own review rounds) or review (the fleet's reviewer, one conf per project)
-        dev = p.get("dev") if isinstance(p.get("dev"), dict) else None
+        dev = p.get("dev") if isinstance(p.get("dev"), dict) else {"name": account} if worker else None   # the pool writes with the fleet's dev App
         lines += [f"app={q(fl.app(dev, 'dev') if dev else '')}", f"reviewer={q(fl.app(b, kind) + '[bot]')}",
                   f"ci={q(p.get('ci', 'yes'))}", f"ci_checks={q(fl.ci_checks(p))}",
                   f"review_note={q(p.get('review_note', ''))}"]
@@ -240,7 +273,7 @@ def conf(fl, pname, p, kind, b, account, machine):
     # [defaults.round] / [defaults.review], a bot's own budget over them: the round's knobs
     lines += [f"{k}={q(knobs[k])}" for k in (ROUND_DEFAULTS if kind == "dev" else REVIEW_DEFAULTS)]
     if kind == "dev":
-        env = fl.env(p, machine, account)
+        env = fl.env(p, machine, account, pname if worker else None)
         if env:
             lines.append("export " + " ".join(f"{k}={q(v)}" for k, v in env.items()))
     return "\n".join(lines) + "\n"
@@ -261,17 +294,20 @@ def lists(fl):
         rv = fl.reviewer if fl.reviewer and fl.reviewer.machine == mname else None
         if rv:
             accounts.append(rv.account)
+        workers = fl.workers(mname)
+        accounts += workers
         out[f"machines/{mname}/lists.sh"] = (
             f"# /etc/fleet/lists.sh: written by `fleet apply lists` from fleet.toml ({fl.fleet.get('name', '')}) for {mname}; do not edit\n"
             f"bots={q(' '.join(accounts + ssh))}\nssh_bots={q(' '.join(ssh))}\nround_bots={q(' '.join(rounds))}\n"
             f"review_bots={q(' '.join(reviews))}\npaused_bots={q(' '.join(paused))}\n"
-            f"reviewer={q(rv.account if rv else '')}\nreviewer_projects={q(' '.join(pn for pn, _ in fl.reviewed()) if rv else '')}\n")
+            f"reviewer={q(rv.account if rv else '')}\nreviewer_projects={q(' '.join(pn for pn, _ in fl.reviewed()) if rv else '')}\n"
+            + (f"workers={q(' '.join(workers))}\npool_projects={q(' '.join(pn for pn, _ in fl.pool_projects(mname)))}\n" if workers else ""))
     for mname, m in fl.machines.items():
         c = m.get("courier")
         if not c:
             continue
         to = c["to"]
-        rv_on = lambda m: [fl.reviewer.name] if fl.reviewer and fl.reviewer.machine == m else []
+        rv_on = lambda m: ([fl.reviewer.name] if fl.reviewer and fl.reviewer.machine == m else []) + fl.workers(m)
         to_names = [g for g, gv in fl.guards.items() if gv.get("machine") == to] + \
                    [b["name"] for *_, b, _a, bm in all_bots if bm == to] + rv_on(to) + \
                    [a for a, av in fl.agents.items() if av.get("machine") == to]
@@ -300,7 +336,7 @@ def tables(fl):
         if p.get("paused") and pname not in paused:
             paused.append(pname)
     botless = [p.get("repo", "").rsplit("/", 1)[-1] for p in fl.projects.values()
-               if not any(isinstance(p.get(k), dict) for k in ("plan", "dev"))]
+               if not any(isinstance(p.get(k), dict) for k in ("plan", "dev")) and p.get("kind") != "pool"]   # the pool's projects are the workers'
     if fl.reviewer:
         bots.append([fl.reviewer.name, "review", "", fl.reviewer.machine, "review", fl.reviewer.account])
     for g, gv in fl.guards.items():   # a guard's project: its own, else the first without bots (as fleet-collect)
@@ -351,6 +387,13 @@ def machine_json(fl, mname):
                          "repo": "", "home": home, "scratch": scratch, "linger": True, "inbox": True, "paused": False,
                          "app": fl.app(r, "review")})
         timers += [{"unit": f"bot-review-for@{pn}.timer", "account": rv.account, "project": pn} for pn, _ in fl.reviewed()]
+    # the pool: accounts without a project of their own; what a worker does, its assignment says
+    for wk in fl.workers(mname):
+        home, scratch = fl.paths(mname, wk)
+        accounts.append({"account": wk, "name": wk, "uid": fl.worker_uid(mname, wk), "kind": "worker", "project": "*",
+                         "repo": "", "home": home, "scratch": scratch, "linger": True, "inbox": True, "paused": False,
+                         "app": ""})
+        timers.append({"unit": f"worker-round@{wk}.timer", "account": wk, "project": "*"})
     for g, gv in fl.guards.items():
         if gv.get("machine") == mname:
             home, scratch = fl.paths(mname, g)
@@ -375,6 +418,13 @@ def machine_json(fl, mname):
            "token_service": ({"account": "fleet", "socket": "/run/fleet/token.sock", "keys": "/var/lib/fleet/apps",
                               "slugs": sorted({v if isinstance(v, str) else v.get("slug", "") for v in fl.apps.values()})}
                              if fl.apps and m.get("role") == "bots" else None),
+           # the pool and who hands out its work: the dispatcher, a timer under the token service's
+           # account, the only one that writes the assignments
+           "pool": ({"workers": fl.workers(mname), "projects": [pn for pn, _ in fl.pool_projects(mname)],
+                     "roles": list(model.POOL_ROLES),
+                     "dispatcher": {"account": "fleet", "unit": "fleet-dispatch.timer", "every": fl.dispatch()["every"],
+                                    "stale": fl.dispatch()["stale"], "assignments": ASSIGNMENTS, "state": DISPATCH_STATE}}
+                    if fl.workers(mname) else None),
            "accounts": accounts, "timers": timers, "courier": courier,
            "courier_lists": lists_.get(f"machines/{mname}/courier.sh")}
     return json.dumps(doc, indent=1) + "\n"
@@ -388,6 +438,11 @@ def render(doc):
     if fl.reviewer:
         for pname, p in fl.reviewed():
             out[f"bots/{fl.reviewer.account}.{pname}.conf"] = conf(fl, pname, p, "review", fl.reviewer_dict(), fl.reviewer.account, fl.reviewer.machine)
+    for mname in fl.bots_machines:
+        for wk in fl.workers(mname):
+            for pname, p in fl.pool_projects(mname):
+                for kind in model.POOL_ROLES:
+                    out[f"bots/{wk}.{pname}.{kind}.conf"] = conf(fl, pname, p, kind, {"name": wk}, wk, mname, worker=True)
     out.update(lists(fl))
     for mname in fl.machines:
         out[f"machines/{mname}/fleet.json"] = machine_json(fl, mname)

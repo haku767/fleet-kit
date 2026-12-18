@@ -372,14 +372,15 @@ def cmd_add_project(args):
         print("fleet add-project: --stack <stack> (from [stacks]) or --test <command> is required (not for --kind session)", file=sys.stderr)
         return 1
     machine = default_machine(doc, args.machine)
-    if machine is None and args.kind != "session" and (not args.no_plan or not args.no_dev):
+    if machine is None and args.kind not in ("session", "pool") and (not args.no_plan or not args.no_dev):
         print("fleet add-project: several machines have role bots; --machine names one", file=sys.stderr)
         return 1
-    # --kind: session (no bots), solo (a dev bot), pair (a plan bot and a dev bot, the default);
-    # --no-plan / --no-dev are the older spelling of the same
+    # --kind: session (no bots), solo (a dev bot), pair (a plan bot and a dev bot, the default),
+    # pool (no bots of its own: the workers of the machine's pool); --no-plan / --no-dev are the
+    # older spelling of the first three
     kind = args.kind or ("session" if args.no_plan and args.no_dev else "solo" if args.no_plan else "pair")
     want_plan = kind == "pair" and not args.no_plan
-    want_dev = kind != "session" and not args.no_dev
+    want_dev = kind not in ("session", "pool") and not args.no_dev
     fields = {"repo": args.repo, "kind": args.kind, "stacks": args.stack or None, "test": args.test, "ci": args.ci,
               "reviews": args.reviews, "machine": args.machine, "paused": True if args.paused else None}
     kinds = []
@@ -532,7 +533,7 @@ def main(argv=None):
     ap_.add_argument("--reviews", type=int, help="approving reviews the default branch's ruleset asks for (fleet ruleset)")
     ap_.add_argument("--plan", metavar="NAME", help="the plan bot's name")
     ap_.add_argument("--dev", metavar="NAME", help="the dev bot's name")
-    ap_.add_argument("--kind", choices=list(model.KINDS), help="session (no bots), solo (a dev bot, the fleet's reviewer reviews), pair (plan and dev bot; the default)")
+    ap_.add_argument("--kind", choices=list(model.KINDS), help="session (no bots), solo (a dev bot, the fleet's reviewer reviews), pool (no bots of its own: the machine's worker pool builds and reviews it), pair (plan and dev bot; the default)")
     ap_.add_argument("--no-plan", action="store_true", help="no plan bot")
     ap_.add_argument("--no-dev", action="store_true", help="no dev bot")
     ap_.add_argument("--machine", help="the bots' machine when several have role bots")

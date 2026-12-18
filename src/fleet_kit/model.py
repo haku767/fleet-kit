@@ -9,7 +9,8 @@ import tomllib
 from dataclasses import dataclass
 
 FAMILIES = ("arch", "nixos")
-KINDS = ("session", "solo", "pair")   # a project's shape: no bots, a dev bot, a plan bot and a dev bot
+KINDS = ("session", "solo", "pair", "pool")   # a project's shape: no bots, a dev bot, a plan bot and a dev bot, the worker pool
+POOL_ROLES = ("dev", "review")   # what the dispatcher hands out to a worker today (the token service also knows deploy and test)
 ROLES = ("bots", "guard")
 CI = ("yes", "no", "auto")
 PEOPLE_ROLES = ("owner", "member", "tester")
@@ -36,9 +37,10 @@ KEYS = {
     "app": {"owner", "slug"},
     "defaults.round": {"every", "max_worktrees", "max_turns", "budget_usd", "model_small", "model_large"},
     "defaults.review": {"every", "max_per_pr", "max_turns", "budget_usd", "model_small", "model_large"},
+    "defaults.dispatch": {"every", "stale"},
     "page": {"set", "sets", "collect_every", "labels"},   # plus one table per set, [page.<set>], its knobs
     "page.labels": {"ready", "next", "decide", "live"},
-    "machine": {"role", "family", "home_root", "scratch_root", "page", "guard", "courier", "admin", "disks", "gpu", "workers"},
+    "machine": {"role", "family", "home_root", "scratch_root", "page", "guard", "courier", "admin", "disks", "gpu", "workers", "worker_uid"},
     "stack": {"test", "allow", "env", "note", "intro", "box"},
     "project": {"repo", "stacks", "test", "test_extra", "test_note", "ci", "ci_note", "ci_checks", "review_note",
                 "allow_extra", "env", "runner", "reads", "deploy", "paused", "owner_app", "ready_also", "plan", "dev", "machine",
@@ -87,6 +89,12 @@ def reviewer(doc):
     if not isinstance(r, dict) or not isinstance(r.get("name"), str):
         return None
     return Bot(r["name"], "review", "*", r.get("account") or r["name"], r.get("machine"), r.get("persona"))
+
+
+def workers(m):
+    """The accounts of a machine's pool: worker-1 to worker-n, n from `workers`."""
+    n = m.get("workers") if isinstance(m, dict) else None
+    return [f"worker-{i}" for i in range(1, n + 1)] if isinstance(n, int) and not isinstance(n, bool) else []
 
 
 def load(path):
@@ -169,10 +177,14 @@ def check(text, doc):
             elif len(spec.get("description", "")) > 100:
                 err(w, "description longer than GitHub's 100 characters")
 
-    for d, allowed in (("round", KEYS["defaults.round"]), ("review", KEYS["defaults.review"])):
+    for d, allowed in (("round", KEYS["defaults.round"]), ("review", KEYS["defaults.review"]), ("dispatch", KEYS["defaults.dispatch"])):
         t = (doc.get("defaults") or {}).get(d)
         if isinstance(t, dict):
             keys(f"defaults.{d}", t, allowed)
+            if d == "dispatch":
+                for k in t:
+                    if k in allowed and not (isinstance(t[k], str) and EVERY.match(t[k])):
+                        err(f"defaults.dispatch.{k}", "a systemd span like 5m or 3h")
     if isinstance((doc.get("defaults") or {}).get("page"), dict):
         warn("defaults.page", "moved to [page] (collect_every) and [page.fantasy] (the budgets); ignored")
 
@@ -221,6 +233,8 @@ def check(text, doc):
         if "workers" in m and not (isinstance(m["workers"], int) and not isinstance(m["workers"], bool) and m["workers"] >= 0
                                    and m.get("role") == "bots"):
             err(f"{w}.workers", "the size of the machine's worker pool: a number from 0, on a machine with role bots")
+        if "worker_uid" in m and (isinstance(m["worker_uid"], bool) or not isinstance(m["worker_uid"], int) or m["worker_uid"] < 1000):
+            err(f"{w}.worker_uid", "the uid of worker-1, a whole number from 1000; worker-2 gets the next one")
         if m.get("role") not in ROLES:
             err(w, f"role must be one of {', '.join(ROLES)}")
         elif m["role"] == "bots":
@@ -355,6 +369,19 @@ def check(text, doc):
                 err(w, "kind solo has a dev bot and no plan bot")
             elif kind == "pair" and not (isinstance(p.get("plan"), dict) and isinstance(p.get("dev"), dict)):
                 err(w, "kind pair has a plan bot and a dev bot")
+            elif kind == "pool":
+                # the pool builds and reviews it: no bot of its own, a worker gets it from the dispatcher
+                pm = p.get("machine") or (bots_machines[0] if bots_machines else None)
+                if has_bots:
+                    err(w, "kind pool has no bots of its own: drop plan and dev (a worker of the pool takes the project)")
+                if not p.get("stacks") and not p.get("test"):
+                    err(w, "a project of the pool needs stacks (or its own test line)")
+                if "machine" not in p and len(bots_machines) > 1:
+                    err(w, f"several machines have role bots ({', '.join(bots_machines)}); say whose pool takes the project")
+                elif not workers(machines.get(pm) or {}):
+                    err(w, f"kind pool needs a worker pool: `workers = <n>` in [machines.{pm or '<name>'}]")
+                if not all(isinstance((apps or {}).get(k), str) for k in ("dev", "review")):
+                    err(w, "kind pool needs [apps] dev and review: a worker's token comes from the token service")
         if has_bots:
             if not p.get("stacks") and not p.get("test"):
                 err(w, "a project with bots needs stacks (or its own test line)")
@@ -405,6 +432,18 @@ def check(text, doc):
             if u in uids:
                 err(where, f"uid {u} is {uids[u]}'s already")
             uids[u] = where
+    for mname, m in machines.items():
+        base = m.get("worker_uid")
+        for i, wk in enumerate(workers(m)):
+            if isinstance(base, int) and not isinstance(base, bool):
+                if base + i in uids:
+                    err(f"machines.{mname}.worker_uid", f"uid {base + i} ({wk}) is {uids[base + i]}'s already")
+                uids.setdefault(base + i, f"machines.{mname} ({wk})")
+            if wk in guard_names or wk in agents or (r is not None and wk in (r.name, r.account)):
+                err(f"machines.{mname}.workers", f"`{wk}` is a guard, an agent or the reviewer already: the pool's accounts are worker-1 to worker-n")
+            for b in bots(doc):
+                if wk in (b.name, b.account):
+                    err(f"machines.{mname}.workers", f"`{wk}` is the bot of projects.{b.project} already: the pool's accounts are worker-1 to worker-n")
     for b in bots(doc):
         if b.name in guard_names:
             err(f"projects.{b.project}.{b.kind}", f"`{b.name}` is also a guard")
@@ -437,8 +476,11 @@ def summary(doc):
     b = bots(doc)
     projects = doc.get("projects") or {}
     with_bots = sum(1 for p in projects.values() if isinstance(p, dict) and (p.get("plan") or p.get("dev")))
+    pool = sum(len(workers(m)) for m in (doc.get("machines") or {}).values())
+    pooled = sum(1 for p in projects.values() if isinstance(p, dict) and p.get("kind") == "pool")
     return (f"{len(doc.get('machines') or {})} machines, {len(doc.get('stacks') or {})} stacks, "
-            f"{len(projects)} projects ({with_bots} with bots), {len(b)} bots"
+            f"{len(projects)} projects ({with_bots} with bots" + (f", {pooled} of the pool" if pooled else "") + f"), {len(b)} bots"
+            + (f", {pool} workers" if pool else "")
             + (f" and a reviewer ({reviewer(doc).name})" if reviewer(doc) else "") + ", "
             f"{len(doc.get('guards') or {})} guards, {len(doc.get('people') or {})} people"
             + (f", {len(doc['agents'])} agents" if doc.get("agents") else ""))

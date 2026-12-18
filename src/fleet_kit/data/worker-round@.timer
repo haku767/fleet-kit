@@ -1,0 +1,11 @@
+[Unit]
+Description=the pool's worker %i: asks for work every {every} (fleet-kit)
+
+[Timer]
+OnBootSec=7min
+OnUnitActiveSec={every}
+RandomizedDelaySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

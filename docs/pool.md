@@ -1,0 +1,87 @@
+# The worker pool
+
+A fleet can give every project a dev bot of its own (`kind = "solo"`, `"pair"`), or keep a
+**pool**: a number of accounts per machine that belong to no project, and a dispatcher that
+gives a free one the work that is there. A project in the pool costs no account, no timer and
+nothing at all while it has no work. [examples/pool.toml](../examples/pool.toml) is such a fleet.
+
+## In the file
+
+```toml
+[machines.box]
+role = "bots"
+workers = 2            # the accounts worker-1 and worker-2
+worker_uid = 1210      # optional: worker-1's uid, worker-2 gets the next one
+
+[projects.myapp]
+repo = "example/myapp"
+kind = "pool"          # no plan, no dev table: the pool builds and reviews it
+stacks = ["python-uv"]
+
+[defaults.dispatch]    # optional, these are the defaults
+every = "5m"           # the dispatcher's look, and how often a worker asks for work
+stale = "3h"           # an assignment nobody finished is taken back after this
+```
+
+`fleet check` wants `[apps] dev` and `review` for a pool project (a worker's token comes from
+the token service, there is no key in its account) and a machine with `workers`. The fleet's
+reviewer, if the file names one, keeps reviewing the projects that have a dev bot; a pool
+project is reviewed by the pool. Both forms can stand in one file, so a fleet moves a project
+at a time: drop its `dev` table, write `kind = "pool"`.
+
+## Who does what
+
+| Part | Account | What it does |
+|---|---|---|
+| `fleet-dispatch` (`fleet-dispatch.timer`) | the token service's (`fleet`) | reads GitHub with a read-only token, writes `/var/lib/fleet/assignments/<worker>.json`, takes it back when the round has ended. Writes nothing on GitHub, calls no model. |
+| `fleet-tokend` | the same | gives a worker the token of its assignment (role `dev`: the dev App, write, that repository; `review`: the review App) and tells it the assignment; nothing without one. |
+| `worker-round` (`worker-round@<worker>.timer`) | the worker | asks for the assignment; none: ends at once. One: `bot-round --project <p>` or `bot-review --project <p>`, once, then says in `<agents_dir>/status/<worker>-worker.json` that the round has ended. |
+
+`fleet render` writes for every worker and every pool project two files,
+`bots/<worker>.<project>.dev.conf` and `.review.conf` (what `bot-round` and `bot-review` read,
+root's like every conf), and `machines/<m>/fleet.json` carries `pool` (workers, projects, the
+dispatcher's account, period and paths), the workers under `accounts` (kind `worker`) and their
+timers. On a machine of the arch family `fleet apply accounts`, `inbox`, `conf` and `rounds`
+make the accounts, inboxes, confs, scripts and units as for the other bots; a worker needs
+Claude Code signed in, like a dev bot.
+
+A worker's home holds one clone per project it has had (`~/<repository>`), its worktrees under
+`~/work/<project>/`, its review checkouts under `~/review/<project>/`; its build caches are per
+project under `<scratch_root>/<worker>/<project>/`. Nothing is shared between workers.
+
+## What counts as work
+
+- **review**: a pull request of the dev App that closes an issue, no draft, checks not running,
+  without an approval or a change request of the review App on its head.
+- **dev**: an open `ready` issue without `live` or `needs-haku` that no open pull request
+  closes; or a pull request of the dev App whose checks fail, or whose latest review on the
+  head asks for changes.
+
+One worker per project and role at a time, review before dev, the project that waited longest
+first. The worker that had a project in a role last gets it again when it is free; a review goes
+to another worker than the one that built last, when one is free.
+
+**An assignment is one round.** When it has ended the dispatcher takes the file back at its
+next look and hands out what is there then, to whoever is free. Work whose round changed
+nothing (it ended `idle`: no issue a trusted actor set `ready`, every slot busy, the head was
+looked at already) is not handed out again until GitHub shows something new; a round that
+could not work (`offline`, `not-signed-in`, a first attempt without a pull request) is.
+The dispatcher does not decide what a round may do: who set `ready`, how many reviews a pull
+request gets and when the owner is called stay with `bot-round` and `bot-review`.
+
+## Looking at it
+
+    fleet-dispatch --dry-run           # what a look would do (as any account the token service serves with read rights)
+    cat <agents_dir>/status/dispatch.json   # the last look: who has what, what waits, notes
+    worker-round status                # in a worker's account: its assignment, the last one it worked on
+    journalctl -u fleet-dispatch       # one line per assignment handed out or taken back
+
+## Limits today
+
+- The roles `test` and `deploy` exist in the token service; the dispatcher hands out `dev` and
+  `review` only, and `worker-round` has no round for the other two.
+- A round's state (attempts per issue, reviews per pull request) is the worker's own. The
+  dispatcher keeps a project with the worker that had it; when another worker takes over, it
+  adopts the open pull requests from GitHub and starts its own count.
+- The page does not show the pool yet (`status/dispatch.json` and the workers' status files are
+  there for it).

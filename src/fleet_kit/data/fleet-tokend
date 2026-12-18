@@ -13,6 +13,8 @@ in [apps] (dev, review, and [apps.<name>] slug). The socket is group-readable fo
 
 Protocol: one JSON line in, one out. In: {"app": null | "dev" | "review" | "<name>", "scope":
 null | "read"}; out: {"token": ..., "until": <epoch>, "slug": ..., "bot_id": ...} or {"error": ...}.
+In: {"what": "assignment"} from a worker; out: {"assignment": {"project": ..., "role": ...,
+"since": ...}} or {"error": "no assignment: ..."}: a worker cannot read the directory, it asks.
 Who gets what (from the file, by the caller's uid):
   a dev bot        its project's repository, the dev App, write (contents, pull requests, issues)
   a plan bot       its project's repository, the review App, review (pull requests, issues; contents read)
@@ -31,6 +33,10 @@ Who gets what (from the file, by the caller's uid):
                    assignment holds at once; a token handed out before lives to its end (an hour
                    at most). The directory and the file must be the service account's and
                    writable for it alone, or the file is not believed.
+  the dispatcher   the service's own account (fleet-dispatch runs under it): the review App,
+                   read only, on the repositories of the projects of kind pool. It reads what
+                   work there is and writes the assignments; it holds no key and writes nothing
+                   on GitHub.
   anyone else      nothing ("not served"; fleet-token falls back to keys of its own)
 A repository under another owner needs [apps.<name>] with that owner; a bot of such a project
 gets that App, a guard gets it with app "<name>" (read).
@@ -84,9 +90,10 @@ def api(method, path, auth, data=None):
 class Fleet:
     """What the file says about accounts: uid -> (kind, project, repo, writes)."""
 
-    def __init__(self, doc, getpwnam=None, assignments=None):
+    def __init__(self, doc, getpwnam=None, assignments=None, own_uid=None):
         import pwd
         self.doc = doc
+        self.own_uid = os.geteuid() if own_uid is None else own_uid   # the dispatcher runs under the service's account
         self.assignments = Path(assignments) if assignments else None
         self.owner = (doc.get("fleet") or {}).get("owner", "")
         self.apps = doc.get("apps") or {}
@@ -118,7 +125,12 @@ class Fleet:
         self.by_uid[uid] = (account, kind, project, repo, writes)
 
     def assignment(self, account):
-        """A worker's assignment as (project, role), or a str why it has none. The file is
+        """A worker's assignment as (project, role), or a str why it has none."""
+        a = self.read_assignment(account)
+        return a if isinstance(a, str) else (a["project"], a["role"])
+
+    def read_assignment(self, account):
+        """A worker's assignment as {project, role, since}, or a str why it has none. The file is
         <assignments>/<account>.json; it counts only when the directory and the file belong to
         the service's account and nobody else can write them."""
         if not self.assignments:
@@ -152,7 +164,7 @@ class Fleet:
             time.strptime(a.get("since"), SINCE)
         except (TypeError, ValueError):
             return f"no assignment: {path} needs since, the time it was handed out, as 2026-01-31T12:00:00Z"
-        return project, role
+        return {"project": project, "role": role, "since": a["since"]}
 
     def slug_for(self, role, owner):
         """The App to use: the fleet's dev/review App for the owner's repositories, else the
@@ -168,6 +180,19 @@ class Fleet:
     def grant(self, uid, want_app=None, scope=None):
         """(slug, [repo names] or None for all, permissions) for a caller, or a str why not."""
         who = self.by_uid.get(uid)
+        if not who and uid == self.own_uid:
+            # the dispatcher: reads the pool's repositories, nothing else and nothing written
+            by_owner = {}
+            for p in self.projects.values():
+                if isinstance(p, dict) and p.get("kind") == "pool" and not p.get("paused") and "/" in str(p.get("repo", "")):
+                    o, n = p["repo"].split("/", 1)
+                    by_owner.setdefault(o.lower(), []).append(n)
+            if want_app and isinstance(self.apps.get(want_app), dict):
+                a = self.apps[want_app]
+                names = by_owner.get(str(a.get("owner", "")).lower(), [])
+                return (a.get("slug"), names, READ) if names else f"no project of the pool under {a.get('owner')}"
+            slug, names = self.slug_for("review", self.owner), by_owner.get(self.owner.lower(), [])
+            return (slug, names, READ) if slug and names else "no review App in [apps], or no project of kind pool"
         if not who:
             return "not served: this account is no bot, reviewer or guard of the fleet"
         account, kind, project, repo, writes = who
@@ -266,6 +291,13 @@ class Minter:
 
 def answer(fleet, minter, uid, request):
     """The JSON answer (a dict) for one request of one uid."""
+    if isinstance(request, dict) and request.get("what") == "assignment":
+        # a worker asks what it has been given: the file is not readable for it
+        who = fleet.by_uid.get(uid)
+        if not who or who[1] != "worker":
+            return {"error": "no assignment: this account is no worker of the pool"}
+        a = fleet.read_assignment(who[0])
+        return {"error": a} if isinstance(a, str) else {"assignment": a}
     want = request.get("app") if isinstance(request, dict) else None
     scope = request.get("scope") if isinstance(request, dict) else None
     if want in ("", "default"):

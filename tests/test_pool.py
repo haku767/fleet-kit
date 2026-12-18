@@ -1,0 +1,429 @@
+"""The worker pool: the file's side (kind pool, workers), what is rendered for a worker, the
+token service's two new answers, the dispatcher's look, the worker's round."""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import tomllib
+import unittest
+
+from fleet_kit import accounts, model, render, rounds
+
+HERE = pathlib.Path(__file__).resolve().parent
+DATA = HERE.parent / "src" / "fleet_kit" / "data"
+POOL = (HERE.parent / "examples" / "pool.toml").read_text()
+
+
+def load(name):
+    spec = importlib.util.spec_from_loader(name, importlib.machinery.SourceFileLoader(name, str(DATA / name.replace("_", "-"))))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def errors(text):
+    return [str(f) for f in model.check(text, tomllib.loads(text)) if f.level == "error"]
+
+
+class FileTests(unittest.TestCase):
+    def test_the_example_is_clean(self):
+        self.assertEqual([str(f) for f in model.check(POOL, tomllib.loads(POOL))], [])
+        self.assertIn("2 of the pool", model.summary(tomllib.loads(POOL)))
+        self.assertIn("2 workers", model.summary(tomllib.loads(POOL)))
+
+    def test_a_pool_project_has_no_bots_and_needs_workers_and_apps(self):
+        e = errors(POOL.replace('kind = "pool"\nstacks = ["python-uv"]\nci = "no"', 'kind = "pool"\nstacks = ["python-uv"]\nci = "no"\ndev = { name = "myapp-dev" }'))
+        self.assertTrue(any("kind pool has no bots of its own" in x for x in e), e)
+        e = errors(POOL.replace("workers = 2 ", "workers = 0 "))
+        self.assertTrue(any("needs a worker pool" in x and "machines.box" in x for x in e), e)
+        e = errors(POOL.replace('review = "example-fleet-review"', "#"))
+        self.assertTrue(any("needs [apps] dev and review" in x for x in e), e)
+
+    def test_worker_uids_and_names_are_the_pools_own(self):
+        e = errors(POOL.replace("worker_uid = 1210", "worker_uid = 999"))
+        self.assertTrue(any("machines.box.worker_uid" in x for x in e), e)
+        taken = POOL + '\n[guards.box-guard]\nmachine = "box"\napps = ["x"]\nuid = 1211\n'
+        self.assertTrue(any("uid 1211 (worker-2)" in x for x in errors(taken)), errors(taken))
+        named = POOL + '\n[agents.worker-1]\nmachine = "box"\naccount = "erik"\n'
+        self.assertTrue(any("`worker-1` is a guard, an agent or the reviewer already" in x for x in errors(named)), errors(named))
+
+    def test_dispatch_defaults_are_spans(self):
+        self.assertTrue(any("defaults.dispatch.every" in x for x in errors(POOL.replace('every = "5m"', 'every = "often"'))))
+
+
+class RenderTests(unittest.TestCase):
+    def setUp(self):
+        self.doc = tomllib.loads(POOL)
+        self.files = render.render(self.doc)
+
+    def test_a_conf_per_worker_project_and_role(self):
+        names = sorted(k for k in self.files if k.startswith("bots/"))
+        self.assertEqual(len(names), 2 * 2 * 2)
+        dev = self.files["bots/worker-2.myapp.dev.conf"]
+        self.assertIn("/etc/fleet/bots/worker-2.myapp.dev.conf", dev.splitlines()[0])
+        for line in ("kind='dev'", "project='myapp'", "name='worker-2'", "dir='/srv/worker-2/myapp'", "app='example-fleet-dev'",
+                     "trusted='example'"):
+            self.assertIn(line, dev)
+        # one account builds several projects: each has its own caches
+        self.assertIn("UV_CACHE_DIR='/data/worker-2/myapp/uv-cache'", dev)
+        self.assertIn("UV_CACHE_DIR='/data/worker-2/tools/uv-cache'", self.files["bots/worker-2.tools.dev.conf"])
+        review = self.files["bots/worker-1.tools.review.conf"]
+        for line in ("kind='review'", "app='example-fleet-dev'", "reviewer='example-fleet-review[bot]'"):
+            self.assertIn(line, review)
+
+    def test_fleet_json_carries_the_pool(self):
+        d = json.loads(self.files["machines/box/fleet.json"])
+        self.assertEqual(d["pool"]["workers"], ["worker-1", "worker-2"])
+        self.assertEqual(d["pool"]["projects"], ["myapp", "tools"])
+        self.assertEqual(d["pool"]["dispatcher"]["account"], "fleet")
+        self.assertEqual(d["pool"]["dispatcher"]["every"], "5m")
+        acc = {a["account"]: a for a in d["accounts"]}
+        self.assertEqual((acc["worker-2"]["kind"], acc["worker-2"]["uid"], acc["worker-2"]["home"], acc["worker-2"]["scratch"]),
+                         ("worker", 1211, "/srv/worker-2", "/data/worker-2"))
+        self.assertIn({"unit": "worker-round@worker-1.timer", "account": "worker-1", "project": "*"}, d["timers"])
+        self.assertIn("workers='worker-1 worker-2'", self.files["machines/box/lists.sh"])
+        self.assertIn("pool_projects='myapp tools'", self.files["machines/box/lists.sh"])
+
+    def test_a_machine_without_workers_has_no_pool(self):
+        solo = tomllib.loads((HERE.parent / "examples" / "solo.toml").read_text())
+        d = json.loads(render.render(solo)["machines/box/fleet.json"])
+        self.assertIsNone(d["pool"])
+        self.assertNotIn("workers=", render.render(solo)["machines/box/lists.sh"])
+
+
+class FakeSystemctl:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, args):
+        self.calls.append(list(args))
+        return ""
+
+
+class ApplyTests(unittest.TestCase):
+    def setUp(self):
+        self.doc = tomllib.loads(POOL.replace('family = "nixos"', 'family = "arch"'))
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name)
+
+    def test_rounds_installs_the_pool(self):
+        sc = FakeSystemctl()
+        rounds.apply(self.doc, "box", root=self.root, systemctl=sc)
+        for s in ("worker-round", "fleet-dispatch"):
+            self.assertEqual((self.root / "usr/local/bin" / s).stat().st_mode & 0o777, 0o755, s)
+        timer = (self.root / "etc/systemd/system/fleet-dispatch.timer").read_text()
+        self.assertIn("OnUnitActiveSec=5m", timer)
+        unit = (self.root / "etc/systemd/system/fleet-dispatch.service").read_text()
+        self.assertIn("ReadWritePaths=/var/lib/fleet /srv/agents/status", unit)
+        self.assertNotIn("{", unit + timer + (self.root / "etc/systemd/system/worker-round@.service").read_text())
+        for unit in ("worker-round@worker-1.timer", "worker-round@worker-2.timer", "fleet-dispatch.timer"):
+            self.assertIn(["enable", unit], sc.calls)
+        self.assertTrue((self.root / "srv/worker-1/review").is_dir())
+
+    def test_accounts_and_inboxes_for_the_workers(self):
+        calls = []
+        accounts.apply_accounts(self.doc, "box", root=self.root, run=lambda argv: calls.append(argv),
+                                user_exists=lambda u: False, group_exists=lambda g: True)
+        add = [c for c in calls if c[0] == "useradd" and c[-1] == "worker-2"]
+        self.assertEqual(len(add), 1)
+        self.assertIn("1211", add[0])
+        self.assertTrue((self.root / "data/worker-2").is_dir())
+        acts = accounts.apply_inbox(self.doc, "box", root=self.root, run=lambda argv: None,
+                                    user_exists=lambda u: True, group_exists=lambda g: True)
+        self.assertTrue(any("inbox/worker-1 " in what for _, what in acts), acts)
+
+
+class TokendTests(unittest.TestCase):
+    def setUp(self):
+        self.td = load("fleet_tokend")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = pathlib.Path(self.tmp.name) / "assignments"
+        self.dir.mkdir(mode=0o700)
+        self.uids = {"worker-1": 1401, "worker-2": 1402}
+        self.fleet = self.td.Fleet(tomllib.loads(POOL), getpwnam=self.uids.__getitem__, assignments=self.dir, own_uid=949)
+
+    def test_a_worker_asks_for_its_assignment(self):
+        self.assertTrue(self.td.answer(self.fleet, None, 1401, {"what": "assignment"})["error"].startswith("no assignment"))
+        a = {"worker": "worker-1", "project": "tools", "role": "review", "since": "2026-01-31T12:00:00Z"}
+        (self.dir / "worker-1.json").write_text(json.dumps(a))
+        (self.dir / "worker-1.json").chmod(0o600)
+        self.assertEqual(self.td.answer(self.fleet, None, 1401, {"what": "assignment"}),
+                         {"assignment": {"project": "tools", "role": "review", "since": "2026-01-31T12:00:00Z"}})
+        # nobody else learns it, and another worker has none
+        self.assertIn("no worker", self.td.answer(self.fleet, None, 4242, {"what": "assignment"})["error"])
+        self.assertTrue(self.td.answer(self.fleet, None, 1402, {"what": "assignment"})["error"].startswith("no assignment"))
+
+    def test_the_dispatcher_reads_the_pools_repositories_and_nothing_else(self):
+        self.assertEqual(self.fleet.grant(949), ("example-fleet-review", ["myapp", "tools"], self.td.READ))
+        self.assertEqual(self.fleet.grant(949, "dev"), ("example-fleet-review", ["myapp", "tools"], self.td.READ))   # no write token by asking
+        d = tomllib.loads(POOL)
+        d["projects"]["tools"]["paused"] = True
+        f = self.td.Fleet(d, getpwnam=self.uids.__getitem__, own_uid=949)
+        self.assertEqual(f.grant(949)[1], ["myapp"])
+        solo = tomllib.loads((HERE.parent / "examples" / "solo.toml").read_text())
+        f = self.td.Fleet(solo, getpwnam=self.uids.__getitem__, own_uid=949)
+        self.assertIn("no project of kind pool", f.grant(949))
+
+
+def issue(n, *labels):
+    return {"number": n, "labels": {"nodes": [{"name": l} for l in labels]}}
+
+
+def pr(n, head="h1", author="example-fleet-dev", closes=(1,), checks="SUCCESS", reviews=(), draft=False, closes_labels=()):
+    return {"number": n, "isDraft": draft, "headRefOid": head, "author": {"login": author},
+            "closingIssuesReferences": {"nodes": [issue(i, "ready", *closes_labels) for i in closes]},
+            "reviews": {"nodes": [{"databaseId": i, "state": s, "author": {"login": who}, "commit": {"oid": h}} for i, s, who, h in reviews]},
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": checks} if checks else None}}]}}
+
+
+def repo(issues=(), prs=()):
+    return {"issues": {"nodes": list(issues)}, "pullRequests": {"nodes": list(prs)}}
+
+
+class DemandTests(unittest.TestCase):
+    def setUp(self):
+        self.fd = load("fleet_dispatch")
+        self.demand = lambda r: self.fd.demand(r, "example-fleet-dev", "example-fleet-review")
+
+    def test_a_ready_issue_is_dev_work_unless_marked_or_in_a_pull_request(self):
+        d = self.demand(repo([issue(3, "ready"), issue(4, "ready", "live"), issue(5, "ready", "needs-haku"), issue(1, "ready")],
+                             [pr(9, closes=(1,), reviews=[(70, "APPROVED", "example-fleet-review", "h1")])]))
+        self.assertEqual(d, {"review": [], "dev": [["build", 3]]})
+
+    def test_a_pull_request_without_a_verdict_on_its_head_is_review_work(self):
+        d = self.demand(repo(prs=[pr(9)]))
+        self.assertEqual(d, {"review": [["review", 9, "h1", "green", 0]], "dev": []})
+        # an approval of an older head does not count, a comment on this one is no verdict
+        old = [(70, "APPROVED", "example-fleet-review", "h0"), (71, "COMMENTED", "example-fleet-review", "h1")]
+        self.assertEqual(self.demand(repo(prs=[pr(9, reviews=old)]))["review"], [["review", 9, "h1", "green", 71]])
+        # not: checks running, a draft, another author's, one that closes no issue, another reviewer's approval alone
+        for other in (pr(9, checks="PENDING"), pr(9, draft=True), pr(9, author="someone"), pr(9, closes=())):
+            self.assertEqual(self.demand(repo(prs=[other]))["review"], [], other)
+        self.assertEqual(len(self.demand(repo(prs=[pr(9, reviews=[(70, "APPROVED", "someone", "h1")])]))["review"]), 1)
+
+    def test_red_checks_or_a_change_request_on_the_head_are_fix_work(self):
+        self.assertEqual(self.demand(repo(prs=[pr(9, checks="FAILURE")]))["dev"], [["fix", 9, "h1", "red", 0]])
+        asked = [(70, "CHANGES_REQUESTED", "example-fleet-review", "h1")]
+        d = self.demand(repo(prs=[pr(9, reviews=asked)]))
+        self.assertEqual(d, {"review": [], "dev": [["fix", 9, "h1", "green", 70]]})
+        # a new head answers the request: the reviewer's turn again
+        d = self.demand(repo(prs=[pr(9, head="h2", reviews=asked)]))
+        self.assertEqual(d, {"review": [["review", 9, "h2", "green", 0]], "dev": []})
+        # marked for the owner: nobody's work
+        self.assertEqual(self.demand(repo(prs=[pr(9, checks="FAILURE", closes_labels=("needs-haku",))])), {"review": [], "dev": []})
+
+
+class LookTests(unittest.TestCase):
+    """One look of the dispatcher over a directory of assignments."""
+
+    T0 = 1769860800   # 2026-01-31T12:00:00Z
+
+    def setUp(self):
+        self.fd = load("fleet_dispatch")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = self.tmp.name
+        self.pool = self.fd.Pool(tomllib.loads(POOL), "box")
+        self.repos = {"myapp": repo(), "tools": repo()}
+        self.status = {}
+        self.state = {}
+        self.said = []
+
+    def look(self, at=0, dry_run=False):
+        def fetch(project):
+            r = self.repos[project]
+            if isinstance(r, Exception):
+                raise r
+            return r
+        held, self.state, self.summary = self.fd.look(self.pool, self.dir, self.state, fetch, self.status.get,
+                                                      now=self.T0 + at, dry_run=dry_run, say=self.said.append)
+        return {w: (a["project"], a["role"]) for w, a in held.items()}
+
+    def file(self, worker):
+        with open(os.path.join(self.dir, f"{worker}.json")) as f:
+            return json.load(f)
+
+    def end(self, worker, outcome):
+        a = self.file(worker)
+        self.status[worker] = dict(a, started=a["since"], ended=a["since"], outcome=outcome)
+
+    def test_the_pool_reads_the_file(self):
+        self.assertEqual(self.pool.workers, ["worker-1", "worker-2"])
+        self.assertEqual(list(self.pool.projects), ["myapp", "tools"])
+        self.assertEqual(self.pool.app_of("myapp"), (None, "example-fleet-dev", "example-fleet-review"))
+        self.assertEqual(self.pool.stale, 3 * 3600)
+
+    def test_nothing_to_do_nothing_written(self):
+        self.assertEqual(self.look(), {})
+        self.assertEqual(os.listdir(self.dir), [])
+        self.assertEqual(self.summary["workers"], {"worker-1": None, "worker-2": None})
+
+    def test_work_goes_to_free_workers_review_first(self):
+        self.repos["myapp"] = repo([issue(3, "ready")], [pr(9)])
+        self.assertEqual(self.look(), {"worker-1": ("myapp", "review"), "worker-2": ("myapp", "dev")})
+        a = self.file("worker-1")
+        self.assertEqual(a, {"worker": "worker-1", "project": "myapp", "role": "review", "since": "2026-01-31T12:00:00Z"})
+        self.assertEqual(os.stat(os.path.join(self.dir, "worker-1.json")).st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(os.listdir(self.dir)), ["worker-1.json", "worker-2.json"])   # no temporary file left
+        # the same look again changes nothing: both are at work
+        self.assertEqual(self.look(60), {"worker-1": ("myapp", "review"), "worker-2": ("myapp", "dev")})
+        self.assertEqual(self.file("worker-1")["since"], "2026-01-31T12:00:00Z")
+
+    def test_more_work_than_workers_waits(self):
+        self.repos["myapp"] = repo([issue(3, "ready")], [pr(9)])
+        self.repos["tools"] = repo([issue(1, "ready")])
+        self.look()
+        self.assertEqual(self.summary["waiting"], [{"project": "tools", "role": "dev", "items": 1}])
+        # worker-2's round ends with a pull request: the assignment goes, the one that waited is next
+        self.end("worker-2", "built")
+        self.repos["myapp"] = repo([issue(3, "ready")], [pr(9), pr(10, closes=(3,), checks="PENDING")])
+        self.assertEqual(self.look(600), {"worker-1": ("myapp", "review"), "worker-2": ("tools", "dev")})
+
+    def test_an_assignment_is_one_round_and_idle_work_waits_for_news(self):
+        self.repos["myapp"] = repo([issue(3, "ready")])
+        self.assertEqual(self.look(), {"worker-1": ("myapp", "dev")})
+        self.assertEqual(self.look(300), {"worker-1": ("myapp", "dev")})      # not ended: stays
+        self.end("worker-1", "idle")                                           # the round found nothing it may build
+        self.assertEqual(self.look(600), {})
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "worker-1.json")))
+        self.assertTrue(any("nothing new since the round that ended idle" in s for s in self.said))
+        self.assertEqual(self.look(900), {})
+        self.repos["myapp"] = repo([issue(3, "ready"), issue(4, "ready")])     # something new on GitHub
+        self.assertEqual(self.look(1200), {"worker-1": ("myapp", "dev")})
+
+    def test_a_round_that_could_not_work_is_tried_again_by_the_same_worker(self):
+        self.repos["tools"] = repo([issue(1, "ready")])
+        self.pool.workers.reverse()                                            # worker-2 is asked first
+        self.assertEqual(self.look(), {"worker-2": ("tools", "dev")})
+        self.pool.workers.reverse()
+        self.end("worker-2", "offline")
+        self.assertEqual(self.look(300), {"worker-2": ("tools", "dev")})       # its clone and worktrees are there
+        self.assertEqual(self.file("worker-2")["since"], "2026-01-31T12:05:00Z")
+
+    def test_a_review_goes_to_another_worker_than_the_builder(self):
+        self.repos["myapp"] = repo([issue(3, "ready")])
+        self.assertEqual(self.look(), {"worker-1": ("myapp", "dev")})
+        self.end("worker-1", "built")
+        self.repos["myapp"] = repo([issue(3, "ready")], [pr(10, closes=(3,))])
+        self.assertEqual(self.look(300), {"worker-2": ("myapp", "review")})
+
+    def test_stale_and_foreign_files_are_taken_back(self):
+        self.repos["myapp"] = repo([issue(3, "ready")])
+        self.look()
+        with open(os.path.join(self.dir, "worker-9.json"), "w") as f:
+            json.dump({"worker": "worker-9", "project": "myapp", "role": "dev", "since": "2026-01-31T12:00:00Z"}, f)
+        self.assertEqual(self.look(3 * 3600 + 1), {"worker-1": ("myapp", "dev")})   # taken back, then handed out anew
+        self.assertEqual(self.file("worker-1")["since"], "2026-01-31T15:00:01Z")
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "worker-9.json")))
+        # a project that left the pool (paused): its worker is free again
+        del self.pool.projects["myapp"]
+        self.assertEqual(self.look(3 * 3600 + 60), {})
+
+    def test_a_status_of_an_older_assignment_does_not_end_the_new_one(self):
+        self.repos["myapp"] = repo([issue(3, "ready")])
+        self.look()
+        self.status["worker-1"] = {"worker": "worker-1", "project": "myapp", "role": "dev", "since": "2026-01-31T11:00:00Z",
+                                   "ended": "2026-01-31T11:30:00Z", "outcome": "built"}
+        self.assertEqual(self.look(300), {"worker-1": ("myapp", "dev")})
+        self.assertEqual(self.file("worker-1")["since"], "2026-01-31T12:00:00Z")
+
+    def test_github_down_for_one_project_leaves_the_others(self):
+        self.repos["myapp"] = OSError("no route")
+        self.repos["tools"] = repo([issue(1, "ready")])
+        self.assertEqual(self.look(), {"worker-1": ("tools", "dev")})
+        self.assertTrue(any(n.startswith("myapp: GitHub did not answer") for n in self.summary["notes"]))
+
+    def test_dry_run_writes_nothing(self):
+        self.repos["myapp"] = repo([issue(3, "ready")])
+        self.assertEqual(self.look(dry_run=True), {"worker-1": ("myapp", "dev")})
+        self.assertEqual(os.listdir(self.dir), [])
+
+
+@unittest.skipUnless(shutil.which("jq"), "worker-round needs jq")
+class WorkerRoundTests(unittest.TestCase):
+    """worker-round with a home of its own: fleet-token, bot-round and bot-review are stand-ins
+    in its ~/.local/bin, the first directory of the script's PATH."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        t = pathlib.Path(self.tmp.name)
+        self.home, self.agents = t / "home", t / "agents"
+        (self.home / ".local/bin").mkdir(parents=True)
+        (self.agents / "status").mkdir(parents=True)
+        self.calls = t / "calls"
+        self.assignment = t / "assignment"
+        fakes = {
+            "fleet-token": f'echo "fleet-token $*" >> {self.calls}\n[ "$1" = assignment ] || exit 0\n[ -f {self.assignment} ] && cat {self.assignment} || {{ echo "no assignment" >&2; exit 1; }}\n',
+            "bot-round": f'echo "bot-round $*" >> {self.calls}\nprintf \'{{"started":"9999","outcome":"built"}}\' > {self.agents}/status/worker-1-round.json\n',
+            "bot-review": f'echo "bot-review $*" >> {self.calls}\nexit 7\n',
+        }
+        for name, body in fakes.items():
+            f = self.home / ".local/bin" / name
+            f.write_text("#!/bin/sh\n" + body)
+            f.chmod(0o755)
+        script = rounds.data("worker-round").replace("agents_dir=/srv/agents", f"agents_dir={self.agents}")
+        self.script = f'id() {{ echo worker-1; }}\ngetent() {{ echo "worker-1:x:1:1::{self.home}:/bin/sh"; }}\n' + script
+
+    def run_round(self, *args):
+        return subprocess.run(["sh", "-c", self.script, "worker-round", *args], capture_output=True, text=True)
+
+    def said(self):
+        return self.calls.read_text().splitlines() if self.calls.exists() else []
+
+    def status(self):
+        return json.loads((self.agents / "status/worker-1-worker.json").read_text())
+
+    def test_no_assignment_nothing_runs(self):
+        r = self.run_round()
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.assertEqual(self.said(), ["fleet-token assignment"])
+        self.assertFalse((self.agents / "status/worker-1-worker.json").exists())
+
+    def test_a_dev_assignment_runs_one_round(self):
+        self.assignment.write_text("myapp dev 2026-01-31T12:00:00Z\n")
+        r = self.run_round()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.said(), ["fleet-token assignment", "fleet-token setup", "bot-round --project myapp"])
+        st = self.status()
+        self.assertEqual((st["worker"], st["project"], st["role"], st["since"], st["outcome"], st["rc"]),
+                         ("worker-1", "myapp", "dev", "2026-01-31T12:00:00Z", "built", "0"))
+        self.assertTrue(st["ended"] >= st["started"])
+        # the timer fires again before the dispatcher looked: the same assignment is not worked twice
+        self.run_round()
+        self.assertEqual(self.said().count("bot-round --project myapp"), 1)
+        # a new assignment of the same work (a later since) is a new round
+        self.assignment.write_text("myapp dev 2026-01-31T12:10:00Z\n")
+        self.run_round()
+        self.assertEqual(self.said().count("bot-round --project myapp"), 2)
+
+    def test_a_round_that_dies_ends_the_assignment_as_failed(self):
+        self.assignment.write_text("tools review 2026-01-31T12:00:00Z\n")
+        r = self.run_round()
+        self.assertEqual(r.returncode, 7)
+        self.assertIn("bot-review --project tools", self.said())
+        st = self.status()
+        self.assertEqual((st["role"], st["outcome"], st["rc"]), ("review", "failed", "7"))
+        self.assertIn("ended", st)
+
+    def test_a_role_without_a_round_and_a_bad_project(self):
+        self.assignment.write_text("myapp deploy 2026-01-31T12:00:00Z\n")
+        r = self.run_round()
+        self.assertEqual(r.returncode, 3)
+        self.assertEqual(self.status()["outcome"], "failed")
+        self.assignment.write_text("../x dev 2026-01-31T12:00:00Z\n")
+        self.assertEqual(self.run_round().returncode, 2)
+
+    def test_scripts_parse(self):
+        for s in ("worker-round", "bot-round", "bot-review"):
+            self.assertEqual(subprocess.run(["sh", "-n"], input=rounds.data(s), capture_output=True, text=True).returncode, 0, s)
+
+
+if __name__ == "__main__":
+    unittest.main()

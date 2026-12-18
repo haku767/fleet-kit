@@ -1,0 +1,43 @@
+# A fleet with a worker pool: no bot belongs to a project. The machine has two workers
+# (worker-1, worker-2); the dispatcher (fleet-dispatch, a timer under the token service's
+# account) looks at the projects of kind "pool" every five minutes and gives a free worker a
+# project and a role, dev or review; the token service gives the worker the token of exactly
+# that. Facts only, never a key or a token.
+
+[fleet]
+name = "erik"
+owner = "example"
+
+[apps]
+dev = "example-fleet-dev"            # writes: branches, pull requests (a worker in the role dev)
+review = "example-fleet-review"      # comments, approves (a worker in the role review; the dispatcher reads with it)
+
+[defaults.dispatch]
+every = "5m"                         # the dispatcher's look and the workers' question for work
+stale = "3h"                         # an assignment nobody finished is taken back after this
+
+[machines.box]
+role = "bots"
+family = "nixos"                     # the machine reads machines/box/fleet.json from `fleet render`
+home_root = "/srv"
+scratch_root = "/data"
+admin = "erik"
+workers = 2                          # the pool: worker-1 and worker-2
+worker_uid = 1210                    # worker-1's uid; worker-2 gets 1211
+
+[stacks.python-uv]
+test = "uv sync; uv run ruff check; uv run pytest"
+allow = ["uv sync*", "uv lock*", "uv run ruff *", "uv run pytest*"]
+env = { UV_CACHE_DIR = "{scratch}/uv-cache", UV_LINK_MODE = "copy" }
+
+[projects.myapp]
+repo = "example/myapp"
+kind = "pool"
+stacks = ["python-uv"]
+ci = "no"
+reviews = 1
+
+[projects.tools]
+repo = "example/tools"
+kind = "pool"
+stacks = ["python-uv"]

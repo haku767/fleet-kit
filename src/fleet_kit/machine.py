@@ -360,12 +360,24 @@ def run(doc, machine=None, root="/", systemctl=None, user_of=None, owner_of=None
         unit = f"bot-round@{acct}.timer" if kind == "dev" else f"bot-review@{acct}.timer"
         out.append(check_timer(host, unit, paused, f"timer:{where}"))
         out.append(check_status(host, agents_dir, b["name"], kind, every[kind], paused, f"status:{b['name']}"))
+    # the pool: every worker's account, scratch, Claude and timer; the dispatcher's timer
+    for wk in fl.workers(machine):
+        out += check_account(host, fl, wk, machine, f"account:{wk}")
+        home = host.user(wk)
+        if home is None:
+            continue
+        out.append(check_scratch(host, fl, wk, machine, f"scratch:{wk}"))
+        out.append(check_claude(host, home, f"claude:{wk}"))
+        out.append(check_timer(host, f"worker-round@{wk}.timer", False, f"timer:{wk}"))
+    if fl.workers(machine):
+        out.append(check_timer(host, "fleet-dispatch.timer", False, "timer:dispatch"))
     for g in ssh_guards:
         out += check_account(host, fl, g, machine, f"account:{g}")
     out.append(check_lists(host, m, rendered, machine))
     out += check_scripts(host, m)
     # every bot, guard and agent of the fleet has an inbox here: the courier carries the notes across
     accounts = {b["name"]: a for *_, b, a, _m in fl.bots()}
+    accounts.update({wk: wk for bm in fl.bots_machines for wk in fl.workers(bm)})
     accounts.update({a: av.get("account", a) for a, av in sorted(fl.agents.items())})
     for name in list(accounts) + sorted(guards):
         out.append(check_inbox(host, agents_dir, name, accounts.get(name, name), guards, f"inbox:{name}"))

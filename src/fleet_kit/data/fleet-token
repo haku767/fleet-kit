@@ -18,6 +18,9 @@ not serve this account, the keys of the account's own App are used, per bot acco
   fleet-token --app <name>        the same for the second App in ~/.config/fleet/<name>/ (with the
                                   service: that App's token, or "dev" for a guard's write token)
   fleet-token --read              with the service: a read-only token
+  fleet-token assignment          a worker of the pool: what the dispatcher gave it, one line
+                                  "<project> <role> <since>"; exit 1 and the reason when it has
+                                  no work (or there is no service)
   fleet-token setup [--app NAME]  git and gh use the App: credential helper, the App as commit author,
                                   ~/.local/bin/gh that runs gh with the token (a guard: --app dev)
   fleet-token git-credential get  git's credential helper (set up by "setup")
@@ -31,7 +34,7 @@ API = "https://api.github.com"
 SOCK = os.environ.get("FLEET_TOKEN_SOCKET", "/run/fleet/token.sock")
 
 
-def from_service(app=None, scope=None, path=None):
+def from_service(app=None, scope=None, path=None, request=None):
     """Ask the fleet's token service. Returns its answer (a dict with token or error), or None
     when there is no service to ask (no socket, or nothing listening)."""
     path = path or SOCK
@@ -41,7 +44,7 @@ def from_service(app=None, scope=None, path=None):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(90)   # a fresh token takes GitHub round trips
             s.connect(path)
-            s.sendall((json.dumps({"app": app, "scope": scope}) + "\n").encode())
+            s.sendall((json.dumps(request or {"app": app, "scope": scope}) + "\n").encode())
             data = b""
             while not data.endswith(b"\n"):
                 chunk = s.recv(65536)
@@ -186,6 +189,11 @@ def main():
         print(token())
     elif args == ["--read"]:
         print(token(None, "read"))
+    elif args == ["assignment"]:
+        a = from_service(request={"what": "assignment"})
+        if not a or "assignment" not in a:
+            sys.exit(f"fleet-token: {(a or {}).get('error') or 'no assignment: no token service on ' + SOCK}")
+        print(a["assignment"]["project"], a["assignment"]["role"], a["assignment"]["since"])
     elif len(args) == 2 and args[0] == "--app" and args[1] and "/" not in args[1]:
         print(token(args[1]))
     elif args == ["setup"]:
