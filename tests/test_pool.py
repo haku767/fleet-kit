@@ -297,6 +297,23 @@ class LookTests(unittest.TestCase):
         self.repos["myapp"] = repo([issue(3, "ready"), issue(4, "ready")])     # something new on GitHub
         self.assertEqual(self.look(1200), {"worker-1": ("myapp", "dev")})
 
+    def test_work_the_owner_gives_back_after_a_mark_is_handed_out_again(self):
+        self.repos["myapp"] = repo([issue(3, "ready")])
+        self.assertEqual(self.look(), {"worker-1": ("myapp", "dev")})
+        self.repos["myapp"] = repo([issue(3, "ready", "needs-haku")])           # the round marked it for the owner
+        self.end("worker-1", "stuck")
+        self.assertEqual(self.look(300), {})
+        self.assertEqual(self.look(600), {})
+        self.repos["myapp"] = repo([issue(3, "ready")])                         # the owner took the mark off
+        self.assertEqual(self.look(900), {"worker-1": ("myapp", "dev")})
+
+    def test_a_stuck_round_whose_mark_never_landed_is_not_repeated(self):
+        self.repos["myapp"] = repo([issue(3, "ready")])
+        self.assertEqual(self.look(), {"worker-1": ("myapp", "dev")})
+        self.end("worker-1", "stuck")                                          # the label could not be set
+        self.assertEqual(self.look(300), {})
+        self.assertEqual(self.look(600), {})
+
     def test_a_round_that_could_not_work_is_tried_again_by_the_same_worker(self):
         self.repos["tools"] = repo([issue(1, "ready")])
         self.pool.workers.reverse()                                            # worker-2 is asked first
@@ -423,6 +440,71 @@ class WorkerRoundTests(unittest.TestCase):
     def test_scripts_parse(self):
         for s in ("worker-round", "bot-round", "bot-review"):
             self.assertEqual(subprocess.run(["sh", "-n"], input=rounds.data(s), capture_output=True, text=True).returncode, 0, s)
+
+
+@unittest.skipUnless(shutil.which("jq"), "bot-round needs jq")
+class ResumeAfterMarkTests(unittest.TestCase):
+    """Step 1c of bot-round on its own: the lines between its heading and step 2's, with gh as a
+    stand-in that answers the issue's state and the timeline's last needs-haku event."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.t = pathlib.Path(self.tmp.name)
+        (self.t / "work").mkdir()
+        (self.t / "bin").mkdir()
+        text = rounds.data("bot-round")
+        self.step = text[text.index("# 1c. "):text.index("# 2. a first attempt")]
+        self.assertIn("state_set $n attempts 0", self.step)
+
+    def run_step(self, labels, events, state="attempts=1\nbranch=worker-1/issue-3\naborted=stuck\n", issue_state="OPEN"):
+        (self.t / "work/3.state").write_text(state.replace("\\n", "\n"))
+        view = json.dumps({"state": issue_state, "labels": [{"name": l} for l in labels]})
+        timeline = json.dumps([[{"event": e, "label": {"name": "needs-haku"}, "actor": {"login": who}} for e, who in events]])
+        (self.t / "view.json").write_text(view)
+        (self.t / "timeline.json").write_text(timeline)
+        gh = self.t / "bin/gh"
+        gh.write_text(f"""#!/bin/sh
+case "$1 $2" in
+"issue view") while [ $# -gt 1 ]; do [ "$1" = --jq ] && exec jq -r "$2" {self.t}/view.json; shift; done ;;
+"api repos/o/r/issues/3/timeline") exec cat {self.t}/timeline.json ;;
+esac
+exit 1
+""")
+        gh.chmod(0o755)
+        head = f"""set -eu
+PATH={self.t}/bin:$PATH work={self.t}/work repo=o/r logfile={self.t}/log trusted='owner example-fleet-review[bot]'
+say() {{ echo "$*"; }}
+state_get() {{ sed -n "s/^$2=//p" "$work/$1.state" 2>/dev/null | tail -1; }}
+state_set() {{ printf '%s=%s\\n' "$2" "$3" >> "$work/$1.state"; }}
+"""
+        r = subprocess.run(["sh", "-c", head + self.step + 'echo "aborted=[$(state_get 3 aborted)] attempts=[$(state_get 3 attempts)]"'],
+                           capture_output=True, text=True, cwd=self.t)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_the_owner_took_the_mark_off(self):
+        out = self.run_step(["ready"], [("labeled", "example-fleet-dev[bot]"), ("unlabeled", "example-fleet-review[bot]")])
+        self.assertIn("aborted=[] attempts=[0]", out)
+        self.assertIn("took needs-haku off", out)
+
+    def test_still_marked_or_not_ready_or_closed(self):
+        marked = [("labeled", "example-fleet-dev[bot]")]
+        off = marked + [("unlabeled", "owner")]
+        self.assertIn("aborted=[stuck] attempts=[1]", self.run_step(["ready", "needs-haku"], marked))
+        self.assertIn("aborted=[stuck] attempts=[1]", self.run_step([], off))
+        self.assertIn("aborted=[stuck] attempts=[1]", self.run_step(["ready", "live"], off))
+        self.assertIn("aborted=[stuck] attempts=[1]", self.run_step(["ready"], off, issue_state="CLOSED"))
+
+    def test_a_mark_that_never_landed_or_a_stranger(self):
+        self.assertIn("aborted=[stuck] attempts=[1]", self.run_step(["ready"], []))
+        out = self.run_step(["ready"], [("labeled", "example-fleet-dev[bot]"), ("unlabeled", "someone")])
+        self.assertIn("aborted=[stuck] attempts=[1]", out)
+        self.assertIn("not trusted", out)
+
+    def test_an_issue_with_a_pull_request_is_the_fix_rounds_business(self):
+        out = self.run_step(["ready"], [("labeled", "x"), ("unlabeled", "owner")], state="attempts=1\naborted=stuck\npr=9\n")
+        self.assertIn("aborted=[stuck] attempts=[1]", out)
 
 
 if __name__ == "__main__":

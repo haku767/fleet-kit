@@ -268,9 +268,18 @@ def look(pool, assignments_dir, state, fetch, status_of, now=None, dry_run=False
             notes.append(f"{pn}: GitHub did not answer ({str(e)[:160]}); no new work for it in this look")
             continue
         for role in ROLES:
-            if not d[role] or any(a["project"] == pn and a["role"] == role for a in held.values()):
+            key = f"{pn}/{role}"
+            if not d[role]:
+                # the work is gone (built, merged, or marked for the owner): what comes back later
+                # is new, also when it names the same issue. Without this an issue whose mark the
+                # owner took off again kept the signature of the round that ended stuck and was
+                # never handed out again
+                if (last.get(key) or {}).get("signature"):
+                    last[key] = dict(last[key], signature=None)
                 continue
-            sig, key = signature(d[role]), f"{pn}/{role}"
+            if any(a["project"] == pn and a["role"] == role for a in held.values()):
+                continue
+            sig = signature(d[role])
             before = last.get(key) or {}
             if before.get("signature") == sig and before.get("outcome") not in AGAIN:
                 notes.append(f"{pn} {role}: nothing new since the round that ended {before.get('outcome')}")
