@@ -66,6 +66,10 @@ next look and hands out what is there then, to whoever is free. Work whose round
 nothing (it ended `idle`: no issue a trusted actor set `ready`, every slot busy, the head was
 looked at already) is not handed out again until GitHub shows something new; a round that
 could not work (`offline`, `not-signed-in`, a first attempt without a pull request) is.
+An issue a round marked for the owner (`needs-haku`) is no work while it carries the mark. When
+a trusted actor takes the mark off and `ready` stays, it is work again and the worker that
+stopped there goes on in its worktree and branch; nobody has to call `bot-round retry` in a
+worker's account.
 The dispatcher does not decide what a round may do: who set `ready`, how many reviews a pull
 request gets and when the owner is called stay with `bot-round` and `bot-review`.
 

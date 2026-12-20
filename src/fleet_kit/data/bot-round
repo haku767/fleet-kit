@@ -28,8 +28,9 @@
 # required, no bypass for Apps) is that fence, not the allowlist.
 # Logs: /srv/<bot>/log/round-<time>.log, `latest` points at the last one. State per issue:
 # work/<n>.state (attempts, branch, pr, aborted, fixes, fixed, fixed_review, busy); an issue with a state file is never picked
-# again, so to retry one, haku (or the bot in its session) removes work/<n>.state and the
-# worktree work/<n>.
+# as new again. One marked for the owner goes on when a trusted actor takes `needs-haku` off and
+# `ready` stays (step 1c), or with `bot-round retry <n>` in the account; to start one from
+# nothing, remove work/<n>.state and the worktree work/<n>.
 #
 # What a round may do: edit files in its worktree (acceptEdits: a write elsewhere is denied, as
 # is every tool not in $allow, since nobody answers prompts), git, gh, the project's checks.
@@ -399,6 +400,31 @@ if [ -n "$fixn" ]; then
   mark_for_haku "$n" "Fix round $fixes on pull request #$pr ($fixwhy) ended without a push." "$log/fix-$n-$fixes"
   exit 0
 fi
+
+# 1c. an issue this account marked for the owner before it had a pull request, whose mark has
+# been taken off again while `ready` stays: that is the owner's word to go on, what `bot-round
+# retry` is inside the account (a worker of a pool has nobody who calls that). Only when the
+# timeline shows the label taken off, and by a trusted actor: an issue whose label never
+# landed must not be built round after round
+for s in "$work"/*.state; do [ -f "$s" ] || continue
+  n=${s##*/}; n=${n%.state}
+  [ "$(state_get $n aborted)" = stuck ] && [ -z "$(state_get $n pr)" ] || continue
+  open=$(gh issue view "$n" -R "$repo" --json state,labels --jq '[.labels[].name] as $l
+        | if .state != "OPEN" or ($l | index("needs-haku")) or ($l | index("live")) or (($l | index("ready")) | not) then "no" else "ready" end' 2>>"$logfile" || echo no)
+  [ "$open" = ready ] || continue
+  # no `set --` here: a login like name[bot] is a glob pattern to an unquoted expansion
+  mark=$(gh api "repos/$repo/issues/$n/timeline" --paginate --slurp 2>>"$logfile" |
+         jq -r 'add | [.[] | select((.event=="labeled" or .event=="unlabeled") and .label.name=="needs-haku")] | last
+                | "\(.event // "none") \(.actor.login // "nobody")"' 2>>"$logfile" || echo "")
+  [ "${mark%% *}" = unlabeled ] || continue
+  who=${mark#* }
+  case " $trusted " in
+  *" $who "*) ;;
+  *) say "#$n: needs-haku was taken off by $who, not trusted; it stays marked here"; continue ;;
+  esac
+  say "#$n: $who took needs-haku off, the attempts start again (worktree and branch kept)"
+  state_set $n aborted ""; state_set $n attempts 0
+done
 
 # 2. a first attempt that ended without a pull request gets its second one before anything new
 # (the worktree and branch are kept for it; without this, the kept worktree would count as busy
