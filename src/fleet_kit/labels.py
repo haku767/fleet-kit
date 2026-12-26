@@ -2,7 +2,7 @@
 
 The set comes from `[labels]` in fleet.toml, or DEFAULT_LABELS when the file has none. A
 description may hold {owner}, {project}, {plan} and {dev} (the bots' names; the owner when a
-project lacks one). A label whose name holds {name} is the bot label: one per bot of the
+project lacks one, and "the pool" for {dev} in a pool project). A label whose name holds {name} is the bot label: one per bot of the
 project. Labels the repository has beyond that are left alone; nothing is ever deleted."""
 
 from urllib.parse import quote
@@ -33,6 +33,8 @@ def desired(doc, pname):
     p = doc["projects"][pname]
     owner = doc["fleet"]["owner"]
     names = {kind: (p.get(kind) or {}).get("name") or owner for kind in ("plan", "dev")}
+    if p.get("kind") == "pool":
+        names["dev"] = "the pool"       # nobody's name stands for the builder there
     fields = {"owner": owner, "project": pname, "plan": names["plan"], "dev": names["dev"]}
     bots = [b.name for b in model.bots(doc) if b.project == pname]
     out = []

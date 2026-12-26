@@ -56,6 +56,12 @@ class PlanBesideThePoolTests(unittest.TestCase):
         self.assertIn("reviewer='example-fleet-plan[bot]'", files["bots/myapp-plan.conf"])
         self.assertIn("app='example-fleet-dev'", files["bots/myapp-plan.conf"])
 
+    def test_the_ready_label_names_the_pool(self):
+        from fleet_kit import labels
+        want = {l["name"]: l for l in labels.desired(tomllib.loads(WITH_PLAN), "myapp")}
+        self.assertEqual(want["ready"]["description"], "Acceptance criteria set; the pool may build it")
+        self.assertEqual(want["next"]["description"], "The ready issue to build first; set by myapp-plan")
+
     def test_the_token_is_its_own_apps(self):
         td = load("fleet_tokend")
         fleet = td.Fleet(tomllib.loads(WITH_PLAN), getpwnam=lambda n: {"myapp-plan": 1220}[n])
