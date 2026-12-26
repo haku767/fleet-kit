@@ -193,7 +193,8 @@ def main():
         a = from_service(request={"what": "assignment"})
         if not a or "assignment" not in a:
             sys.exit(f"fleet-token: {(a or {}).get('error') or 'no assignment: no token service on ' + SOCK}")
-        print(a["assignment"]["project"], a["assignment"]["role"], a["assignment"]["since"])
+        # the item, when the dispatcher named one: "build <issue>" or "fix <pull request>"
+        print(a["assignment"]["project"], a["assignment"]["role"], a["assignment"]["since"], *a["assignment"].get("item", []))
     elif len(args) == 2 and args[0] == "--app" and args[1] and "/" not in args[1]:
         print(token(args[1]))
     elif args == ["setup"]:

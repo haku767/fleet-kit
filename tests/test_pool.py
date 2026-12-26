@@ -194,6 +194,12 @@ class TokendTests(unittest.TestCase):
         (self.dir / "worker-1.json").chmod(0o600)
         self.assertEqual(self.td.answer(self.fleet, None, 1401, {"what": "assignment"}),
                          {"assignment": {"project": "tools", "role": "review", "since": "2026-01-31T12:00:00Z"}})
+        # a dev assignment's item comes along; anything else in its place does not
+        for item, out in ((["build", 12], ["build", 12]), (["fix", 9], ["fix", 9]), (["deploy", 1], None), (["build", "12"], None),
+                          (["build", 0], None), (["fix", True], None), ("build 12", None), (["build", 12, "x"], None)):
+            (self.dir / "worker-1.json").write_text(json.dumps(dict(a, role="dev", item=item, key="12")))
+            got = self.td.answer(self.fleet, None, 1401, {"what": "assignment"})["assignment"]
+            self.assertEqual(got, dict({"project": "tools", "role": "dev", "since": "2026-01-31T12:00:00Z"}, **({"item": out} if out else {})), item)
         # nobody else learns it, and another worker has none
         self.assertIn("no worker", self.td.answer(self.fleet, None, 4242, {"what": "assignment"})["error"])
         self.assertTrue(self.td.answer(self.fleet, None, 1402, {"what": "assignment"})["error"].startswith("no assignment"))
@@ -329,6 +335,9 @@ class LookTests(unittest.TestCase):
     def test_work_goes_to_free_workers_review_first(self):
         self.repos["myapp"] = repo([issue(3, "ready")], [pr(9)])
         self.assertEqual(self.look(), {"worker-1": ("myapp", "review"), "worker-2": ("myapp", "dev")})
+        self.assertEqual(self.file("worker-2"), {"worker": "worker-2", "project": "myapp", "role": "dev", "since": "2026-01-31T12:00:00Z",
+                                                 "item": ["build", 3], "key": "3"})
+        self.assertEqual(self.summary["workers"]["worker-2"], {"project": "myapp", "role": "dev", "since": "2026-01-31T12:00:00Z", "item": ["build", 3]})
         a = self.file("worker-1")
         self.assertEqual(a, {"worker": "worker-1", "project": "myapp", "role": "review", "since": "2026-01-31T12:00:00Z"})
         self.assertEqual(os.stat(os.path.join(self.dir, "worker-1.json")).st_mode & 0o777, 0o600)
@@ -357,7 +366,93 @@ class LookTests(unittest.TestCase):
         self.assertTrue(any("nothing new since the round that ended idle" in s for s in self.said))
         self.assertEqual(self.look(900), {})
         self.repos["myapp"] = repo([issue(3, "ready"), issue(4, "ready")])     # something new on GitHub
-        self.assertEqual(self.look(1200), {"worker-1": ("myapp", "dev")})
+        self.assertEqual(self.look(1200), {"worker-1": ("myapp", "dev"), "worker-2": ("myapp", "dev")})
+        self.assertEqual((self.file("worker-1")["item"], self.file("worker-2")["item"]), (["build", 3], ["build", 4]))   # 3 again where it was
+
+    def test_dev_work_is_handed_out_per_item(self):
+        self.repos["myapp"] = repo([issue(3, "ready"), issue(4, "ready"), issue(5, "ready")])
+        self.assertEqual(self.look(), {"worker-1": ("myapp", "dev"), "worker-2": ("myapp", "dev")})
+        self.assertEqual((self.file("worker-1")["item"], self.file("worker-2")["item"]), (["build", 3], ["build", 4]))
+        self.assertEqual(self.summary["waiting"], [{"project": "myapp", "role": "dev", "items": 1}])
+        # the same look again: both at work, nothing handed out twice
+        self.look(60)
+        self.assertEqual((self.file("worker-1")["item"], self.file("worker-2")["item"]), (["build", 3], ["build", 4]))
+        # worker-1 built 3: it gets the next item, 4 stays worker-2's
+        self.end("worker-1", "built")
+        self.repos["myapp"] = repo([issue(3, "ready"), issue(4, "ready"), issue(5, "ready")], [pr(10, closes=(3,), checks="PENDING")])
+        self.look(300)
+        self.assertEqual((self.file("worker-1")["item"], self.file("worker-2")["item"]), (["build", 5], ["build", 4]))
+
+    def test_an_issue_is_never_two_workers_at_once(self):
+        self.repos["myapp"] = repo([issue(3, "ready")])
+        self.assertEqual(self.look(), {"worker-1": ("myapp", "dev")})
+        # its pull request is there and red before the builder's round has ended: the fix waits for it
+        self.repos["myapp"] = repo([issue(3, "ready")], [pr(10, closes=(3,), checks="FAILURE", draft=True)])
+        self.assertEqual(self.look(60), {"worker-1": ("myapp", "dev")})
+        self.end("worker-1", "built")
+        self.assertEqual(self.look(300), {"worker-1": ("myapp", "dev")})        # and goes to the worker that built it
+        self.assertEqual((self.file("worker-1")["item"], self.file("worker-1")["key"]), (["fix", 10], "3"))
+        # two pull requests for one issue: one at a time
+        self.end("worker-1", "fix-pushed")
+        self.repos["myapp"] = repo([issue(3, "ready")], [pr(10, head="h2", closes=(3,), checks="FAILURE", draft=True),
+                                                         pr(11, closes=(3,), checks="FAILURE", draft=True)])
+        self.assertEqual(self.look(600), {"worker-1": ("myapp", "dev")})
+
+    def test_fixes_before_builds_and_next_first(self):
+        self.pool.workers.append("worker-3")
+        self.repos["myapp"] = repo([issue(3, "ready"), issue(4, "ready", "next"), issue(5, "ready")],
+                                   [pr(10, closes=(1,), checks="FAILURE", draft=True)])
+        self.look()
+        self.assertEqual([self.file(f"worker-{n}")["item"] for n in (1, 2, 3)], [["fix", 10], ["build", 4], ["build", 3]])
+        self.assertEqual(self.summary["waiting"], [{"project": "myapp", "role": "dev", "items": 1}])
+
+    def test_the_projects_take_turns(self):
+        self.repos["myapp"] = repo([issue(3, "ready"), issue(4, "ready")])
+        self.repos["tools"] = repo([issue(1, "ready")])
+        self.assertEqual(self.look(), {"worker-1": ("myapp", "dev"), "worker-2": ("tools", "dev")})
+        self.assertEqual(self.summary["waiting"], [{"project": "myapp", "role": "dev", "items": 1}])
+        # what a project holds counts: with myapp's first item still in work, a free worker goes to tools
+        self.end("worker-2", "built")
+        self.repos["tools"] = repo([issue(1, "ready"), issue(2, "ready")], [pr(7, closes=(1,), checks="PENDING")])
+        self.assertEqual(self.look(300), {"worker-1": ("myapp", "dev"), "worker-2": ("tools", "dev")})
+        self.assertEqual(self.file("worker-2")["item"], ["build", 2])
+
+    def test_an_item_whose_round_found_nothing_waits_while_the_others_go_on(self):
+        self.repos["myapp"] = repo([issue(3, "ready"), issue(4, "ready")])
+        self.look()
+        self.end("worker-1", "idle")                                           # 3: its ready is not a trusted actor's, say
+        self.assertEqual(self.look(300), {"worker-2": ("myapp", "dev")})
+        self.assertTrue(any("myapp dev build 3: nothing new since the round that ended idle" in s for s in self.said))
+        self.end("worker-2", "offline")                                        # 4 could not work: again, same worker
+        self.assertEqual(self.look(600), {"worker-2": ("myapp", "dev")})
+        self.assertEqual(self.file("worker-2")["item"], ["build", 4])
+
+    def test_an_assignment_without_an_item_holds_the_projects_dev_work(self):
+        self.repos["myapp"] = repo([issue(3, "ready"), issue(4, "ready")], [pr(9)])
+        with open(os.path.join(self.dir, "worker-1.json"), "w") as f:         # an older dispatcher wrote it
+            json.dump({"worker": "worker-1", "project": "myapp", "role": "dev", "since": "2026-01-31T11:55:00Z"}, f)
+        self.assertEqual(self.look(), {"worker-1": ("myapp", "dev"), "worker-2": ("myapp", "review")})
+        self.status["worker-1"] = dict(self.file("worker-1"), ended="2026-01-31T12:01:00Z", outcome="built")
+        self.status["worker-2"] = dict(self.file("worker-2"), ended="2026-01-31T12:01:00Z", outcome="approved")
+        self.repos["myapp"] = repo([issue(3, "ready"), issue(4, "ready")])
+        self.assertEqual(self.look(300), {"worker-1": ("myapp", "dev"), "worker-2": ("myapp", "dev")})
+        self.assertIn("item", self.file("worker-1"))
+        # an item that is none: the file is no assignment
+        with open(os.path.join(self.dir, "worker-2.json"), "w") as f:
+            json.dump({"worker": "worker-2", "project": "myapp", "role": "dev", "since": "2026-01-31T12:05:00Z", "item": ["deploy", 4], "key": "4"}, f)
+        self.look(360)
+        self.assertEqual(self.file("worker-2")["item"], ["build", 4])
+        self.assertEqual(self.file("worker-2")["since"], "2026-01-31T12:06:00Z")
+
+    def test_an_issues_entry_is_forgotten_after_a_while(self):
+        self.repos["myapp"] = repo([issue(3, "ready")])
+        self.look()
+        self.end("worker-1", "built")
+        self.repos["myapp"] = repo()
+        self.look(300)
+        self.assertIn("myapp/dev#3", self.state["last"])
+        self.look(300 + self.fd.FORGET + 1)
+        self.assertNotIn("myapp/dev#3", self.state["last"])
 
     def test_work_the_owner_gives_back_after_a_mark_is_handed_out_again(self):
         self.repos["myapp"] = repo([issue(3, "ready")])
@@ -482,6 +577,20 @@ class WorkerRoundTests(unittest.TestCase):
         self.run_round()
         self.assertEqual(self.said().count("bot-round --project myapp"), 2)
 
+    def test_a_dev_assignment_with_an_item_runs_a_round_for_that_item(self):
+        self.assignment.write_text("myapp dev 2026-01-31T12:00:00Z build 12\n")
+        self.assertEqual(self.run_round().returncode, 0)
+        self.assignment.write_text("myapp dev 2026-01-31T12:10:00Z fix 9\n")
+        self.run_round()
+        self.run_round()   # worked once
+        self.assertEqual([c for c in self.said() if c.startswith("bot-round")],
+                         ["bot-round --project myapp --only build 12", "bot-round --project myapp --only fix 9"])
+        self.assertEqual(self.status()["outcome"], "built")
+        for bad in ("deploy 3", "build", "build 3x", "fix -1"):
+            self.assignment.write_text(f"myapp dev 2026-01-31T12:20:00Z {bad}\n")
+            self.assertEqual(self.run_round().returncode, 2, bad)
+        self.assertEqual(len([c for c in self.said() if c.startswith("bot-round")]), 2)
+
     def test_a_round_that_dies_ends_the_assignment_as_failed(self):
         self.assignment.write_text("tools review 2026-01-31T12:00:00Z\n")
         r = self.run_round()
@@ -567,6 +676,99 @@ state_set() {{ printf '%s=%s\\n' "$2" "$3" >> "$work/$1.state"; }}
     def test_an_issue_with_a_pull_request_is_the_fix_rounds_business(self):
         out = self.run_step(["ready"], [("labeled", "x"), ("unlabeled", "owner")], state="attempts=1\naborted=stuck\npr=9\n")
         self.assertIn("aborted=[stuck] attempts=[1]", out)
+
+
+@unittest.skipUnless(shutil.which("jq"), "bot-round needs jq")
+class OnlyTests(unittest.TestCase):
+    """bot-round --only: the tidy loop (which pull request gets the fix round) and the choice of
+    the issue to build, each on its own with gh as a stand-in."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.t = pathlib.Path(self.tmp.name)
+        (self.t / "work").mkdir()
+        (self.t / "bin").mkdir()
+        self.text = rounds.data("bot-round")
+        timeline = json.dumps([[{"event": "labeled", "label": {"name": "ready"}, "actor": {"login": "owner"}}]])
+        (self.t / "timeline.json").write_text(timeline)
+        gh = self.t / "bin/gh"
+        gh.write_text(f"""#!/bin/sh
+case "$1 $2 $*" in
+"pr view "*headRefOid*) echo "h1 APPROVED CONFLICTING" ;;
+"pr view "*) echo OPEN ;;
+"pr list "*) ;;
+"issue list "*) printf '3\\n4\\n' ;;
+"api repos/o/r/commits/"*) echo OK ;;
+"api repos/o/r/issues/"*) cat {self.t}/timeline.json ;;
+*) exit 1 ;;
+esac
+""")
+        gh.chmod(0o755)
+        self.head = f"""set -eu
+PATH={self.t}/bin:$PATH work={self.t}/work repo=o/r logfile={self.t}/log log={self.t} trusted='owner' main=main max=2
+for_project=myapp guard= inbox= owner=owner name=worker-1 outcome=running what=
+say() {{ echo "$*"; }}
+state_get() {{ sed -n "s/^$2=//p" "$work/$1.state" 2>/dev/null | tail -1; }}
+state_set() {{ printf '%s=%s\\n' "$2" "$3" >> "$work/$1.state"; }}
+"""
+
+    def run_part(self, start, end, only, tail):
+        part = self.text[self.text.index(start):self.text.index(end)]
+        kind, _, n = only.partition(" ")
+        r = subprocess.run(["sh", "-c", self.head + f"only={kind} only_n={n}\n" + part + tail], capture_output=True, text=True, cwd=self.t)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_the_arguments(self):
+        for bad in (["--only"], ["--only", "deploy", "3"], ["--only", "build"], ["--only", "fix", "x"], ["--project", "p", "--only", "build", "3x"]):
+            r = subprocess.run(["sh", "-c", self.text, "bot-round", *bad], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 2, bad)
+            self.assertIn("--only", r.stderr, bad)
+
+    def fix(self, only):
+        for n, pr_n in ((3, 10), (5, 11)):
+            (self.t / f"work/{n}.state").write_text(f"attempts=1\nbranch=worker-1/issue-{n}\npr={pr_n}\n")
+        return self.run_part("# 1. tidy:", "# 1b. the fix round", only, 'echo "fixn=[$fixn] busy=[$(state_get 3 busy)$(state_get 5 busy)]"')
+
+    def test_only_the_named_pull_request_gets_the_fix_round(self):
+        self.assertIn("fixn=[3] busy=[yesyes]", self.fix(""))          # a dev bot's round: the first that needs one
+        self.assertIn("fixn=[5] busy=[yesyes]", self.fix("fix 11"))
+        self.assertIn("fixn=[3]", self.fix("fix 10"))
+        self.assertIn("fixn=[] busy=[yesyes]", self.fix("fix 12"))      # not this account's, or gone
+        self.assertIn("fixn=[] busy=[yesyes]", self.fix("build 4"))
+
+    def test_a_round_for_a_fix_builds_nothing(self):
+        out = self.run_part("# a round for one pull request that found nothing", "# 1c. ", "fix 11", "echo not-reached")
+        self.assertIn("needs no fix round here", out)
+        self.assertNotIn("not-reached", out)
+        self.assertIn("not-reached", self.run_part("# a round for one pull request that found nothing", "# 1c. ", "build 4", "echo not-reached"))
+        self.assertIn("not-reached", self.run_part("# a round for one pull request that found nothing", "# 1c. ", "", "echo not-reached"))
+
+    def build(self, only, busy=0, state=None):
+        for n in range(busy):   # worktrees whose pull request still needs a dev round: they hold a slot
+            (self.t / f"work/{90 + n}").mkdir(exist_ok=True)
+            (self.t / f"work/{90 + n}.state").write_text(f"attempts=1\npr={70 + n}\nbusy=yes\n")
+        if state:
+            (self.t / "work" / state[0]).write_text(state[1])
+        return self.run_part("# 2. a first attempt", "n=$pick\nsize=", only, 'echo "pick=[$pick]"')
+
+    def test_only_the_named_issue_is_built(self):
+        self.assertIn("pick=[3]", self.build(""))
+        self.assertIn("pick=[4]", self.build("build 4"))
+        out = self.build("build 9")                                     # not ready any more
+        self.assertIn("no ready issue to build (asked for #9", out)
+        self.assertNotIn("pick=", out)
+
+    def test_busy_worktrees_do_not_hold_an_assigned_item_back(self):
+        self.assertIn("2 of 2 worktrees busy", self.build("", busy=2))
+        self.assertIn("pick=[4]", self.build("build 4", busy=2))
+
+    def test_a_second_attempt_only_of_the_named_issue(self):
+        left = ("3.state", "attempts=1\nbranch=worker-1/issue-3\n")
+        self.assertIn("pick=[3]", self.build("", state=left))
+        self.assertIn("pick=[3]", self.build("build 3", state=left))
+        self.assertIn("pick=[4]", self.build("build 4", state=left))
 
 
 if __name__ == "__main__":

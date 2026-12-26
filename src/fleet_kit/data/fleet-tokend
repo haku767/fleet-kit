@@ -132,9 +132,11 @@ class Fleet:
         return a if isinstance(a, str) else (a["project"], a["role"])
 
     def read_assignment(self, account):
-        """A worker's assignment as {project, role, since}, or a str why it has none. The file is
-        <assignments>/<account>.json; it counts only when the directory and the file belong to
-        the service's account and nobody else can write them."""
+        """A worker's assignment as {project, role, since}, or a str why it has none; with `item`
+        when the file names one piece of dev work, ["build", <issue>] or ["fix", <pull request>]
+        (anything else in that place is left out: the round then takes the project's work as it
+        finds it). The file is <assignments>/<account>.json; it counts only when the directory
+        and the file belong to the service's account and nobody else can write them."""
         if not self.assignments:
             return f"no assignment: {account} has no work (the service runs without --assignments)"
         path = self.assignments / f"{account}.json"
@@ -166,7 +168,12 @@ class Fleet:
             time.strptime(a.get("since"), SINCE)
         except (TypeError, ValueError):
             return f"no assignment: {path} needs since, the time it was handed out, as 2026-01-31T12:00:00Z"
-        return {"project": project, "role": role, "since": a["since"]}
+        out = {"project": project, "role": role, "since": a["since"]}
+        item = a.get("item")
+        if isinstance(item, list) and len(item) == 2 and item[0] in ("build", "fix") \
+                and isinstance(item[1], int) and not isinstance(item[1], bool) and item[1] > 0:
+            out["item"] = item
+        return out
 
     def slug_for(self, role, owner):
         """The App to use: the fleet's dev/review App for the owner's repositories, else the
