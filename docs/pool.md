@@ -72,8 +72,10 @@ project under `<scratch_root>/<worker>/<project>/`. Nothing is shared between wo
 - **review**: a pull request of the dev App that closes an issue, no draft, checks not running,
   without an approval or a change request of the review App on its head.
 - **dev**: an open `ready` issue without `live` or `needs-haku` that no open pull request
-  closes; or a pull request of the dev App whose checks fail, or whose latest review on the
-  head asks for changes.
+  closes; or a pull request of the dev App whose checks fail, whose latest review on the
+  head asks for changes, or that has a merge conflict with the main branch (approved or not:
+  the fix round merges the main branch into the branch, never rebases, and the new head is
+  reviewed again; while GitHub has not computed whether it merges, it is no work).
 
 One worker per project and role at a time, review before dev, the project that waited longest
 first. The worker that had a project in a role last gets it again when it is free; a review goes

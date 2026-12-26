@@ -48,7 +48,7 @@ AGAIN = {None, "offline", "retry", "not-signed-in", "unposted", "stale", "failed
 READY, LIVE, DECIDE = "ready", "live", "needs-haku"       # the labels bot-round goes by
 QUERY = """query($o:String!,$n:String!){repository(owner:$o,name:$n){
  issues(states:OPEN,labels:["%s"],first:100){nodes{number labels(first:30){nodes{name}}}}
- pullRequests(states:OPEN,first:50){nodes{number isDraft headRefOid author{login}
+ pullRequests(states:OPEN,first:50){nodes{number isDraft headRefOid mergeable author{login}
   closingIssuesReferences(first:10){nodes{number labels(first:30){nodes{name}}}}
   reviews(last:50){nodes{databaseId state author{login} commit{oid}}}
   commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}""" % READY
@@ -190,8 +190,13 @@ def demand(repo, dev_app, review_app):
         on_head = [r for r in reviews if ((r.get("commit") or {}).get("oid")) == head]
         final = [r for r in on_head if r.get("state") in ("APPROVED", "CHANGES_REQUESTED")]
         last = final[-1] if final else None
-        if checks == "red" or (last and last["state"] == "CHANGES_REQUESTED"):
-            out["dev"].append(["fix", pr["number"], head, checks, last["databaseId"] if last else 0])
+        # a conflict with the main branch is fix work whatever the review said: nothing else ever
+        # changes an approved pull request that cannot be merged. UNKNOWN (GitHub computes it
+        # lazily) is no work, the next look decides. The word is in the item only when there is
+        # a conflict, so the other items keep their signature
+        conflict = pr.get("mergeable") == "CONFLICTING"
+        if checks == "red" or (last and last["state"] == "CHANGES_REQUESTED") or conflict:
+            out["dev"].append(["fix", pr["number"], head, checks, last["databaseId"] if last else 0] + (["conflict"] if conflict else []))
         if not pr.get("isDraft") and closes and checks != "pending" and not final:
             out["review"].append(["review", pr["number"], head, checks, on_head[-1]["databaseId"] if on_head else 0])
     return out

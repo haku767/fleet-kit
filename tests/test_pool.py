@@ -214,8 +214,8 @@ def issue(n, *labels):
     return {"number": n, "labels": {"nodes": [{"name": l} for l in labels]}}
 
 
-def pr(n, head="h1", author="example-fleet-dev", closes=(1,), checks="SUCCESS", reviews=(), draft=False, closes_labels=()):
-    return {"number": n, "isDraft": draft, "headRefOid": head, "author": {"login": author},
+def pr(n, head="h1", author="example-fleet-dev", closes=(1,), checks="SUCCESS", reviews=(), draft=False, closes_labels=(), mergeable="MERGEABLE"):
+    return {"number": n, "isDraft": draft, "headRefOid": head, "mergeable": mergeable, "author": {"login": author},
             "closingIssuesReferences": {"nodes": [issue(i, "ready", *closes_labels) for i in closes]},
             "reviews": {"nodes": [{"databaseId": i, "state": s, "author": {"login": who}, "commit": {"oid": h}} for i, s, who, h in reviews]},
             "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": checks} if checks else None}}]}}
@@ -256,6 +256,29 @@ class DemandTests(unittest.TestCase):
         self.assertEqual(d, {"review": [["review", 9, "h2", "green", 0]], "dev": []})
         # marked for the owner: nobody's work
         self.assertEqual(self.demand(repo(prs=[pr(9, checks="FAILURE", closes_labels=("needs-haku",))])), {"review": [], "dev": []})
+
+    def test_a_conflict_with_the_main_branch_is_fix_work_even_when_approved(self):
+        ok = [(70, "APPROVED", "example-fleet-review", "h1")]
+        d = self.demand(repo(prs=[pr(9, reviews=ok, mergeable="CONFLICTING")]))
+        self.assertEqual(d, {"review": [], "dev": [["fix", 9, "h1", "green", 70, "conflict"]]})
+        # the same look again is the same item: a round that could not push is not repeated
+        again = self.demand(repo(prs=[pr(9, reviews=ok, mergeable="CONFLICTING")]))
+        self.assertEqual(self.fd.signature(d["dev"]), self.fd.signature(again["dev"]))
+        # it merges, or GitHub does not know yet: no work
+        for state in ("MERGEABLE", "UNKNOWN", None):
+            self.assertEqual(self.demand(repo(prs=[pr(9, reviews=ok, mergeable=state)])), {"review": [], "dev": []}, state)
+        # together with red checks or a change request it is one item
+        asked = [(71, "CHANGES_REQUESTED", "example-fleet-review", "h1")]
+        d = self.demand(repo(prs=[pr(9, checks="FAILURE", reviews=asked, mergeable="CONFLICTING")]))
+        self.assertEqual(d["dev"], [["fix", 9, "h1", "red", 71, "conflict"]])
+        # without a verdict on the head it is fix work and review work as before
+        d = self.demand(repo(prs=[pr(9, mergeable="CONFLICTING")]))
+        self.assertEqual(d, {"review": [["review", 9, "h1", "green", 0]], "dev": [["fix", 9, "h1", "green", 0, "conflict"]]})
+        # not: another author's, one marked for the owner
+        self.assertEqual(self.demand(repo(prs=[pr(9, author="someone", mergeable="CONFLICTING")]))["dev"], [])
+        self.assertEqual(self.demand(repo(prs=[pr(9, reviews=ok, mergeable="CONFLICTING", closes_labels=("needs-haku",))])),
+                         {"review": [], "dev": []})
+        self.assertIn(" mergeable ", self.fd.QUERY)
 
 
 class LookTests(unittest.TestCase):
