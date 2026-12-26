@@ -207,9 +207,11 @@ class Fleet:
         return " ".join([f"--cache {scratch}"] + [f"-e {k}" for k in self.env(p, machine, account, project)])
 
     def trusted(self, p):
-        """Who may set `ready`: the owner, the fleet's reviewer, the project's plan bot, `ready_also`."""
+        """Who may set `ready`: the owner, the fleet's reviewer where it reviews (a project with a
+        dev bot), the project's plan bot, `ready_also`. Not the reviewer's App in a project of the
+        pool: a worker in the role review holds that App there, and the pool must not hand itself work."""
         who = [self.owner]
-        if self.reviewer:
+        if self.reviewer and isinstance(p.get("dev"), dict):
             who.append(f"{self.app(self.reviewer_dict(), 'review')}[bot]")
         plan = p.get("plan")
         if isinstance(plan, dict) and plan.get("name"):

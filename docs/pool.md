@@ -29,6 +29,9 @@ reviewer, if the file names one, keeps reviewing the projects that have a dev bo
 project is reviewed by the pool. Both forms can stand in one file, so a fleet moves a project
 at a time: drop its `dev` table, write `kind = "pool"`.
 
+Only the owner (and `ready_also`) may set `ready` in a pool project. The review App is not
+trusted there, also in a fleet with a reviewer: a worker in the role review holds it.
+
 ## Who does what
 
 | Part | Account | What it does |
