@@ -220,10 +220,10 @@ def cmd_apply(args):
 
 
 def projects_for(doc, name, cmd):
-    """The projects a GitHub command works on: one by name, or `all` with bots."""
+    """The projects a GitHub command works on: one by name, or `all` with bots or of the pool."""
     projects = doc.get("projects") or {}
     if name == "all":
-        return [n for n, p in projects.items() if p.get("plan") or p.get("dev")]
+        return [n for n, p in projects.items() if p.get("plan") or p.get("dev") or p.get("kind") == "pool"]
     if name not in projects:
         print(f"fleet {cmd}: no project {name} in the file", file=sys.stderr)
         return None
@@ -242,7 +242,7 @@ def cmd_labels(args):
     for pname in names:
         p = doc["projects"][pname]
         repo = p["repo"]
-        if not (p.get("plan") or p.get("dev")):
+        if not (p.get("plan") or p.get("dev") or p.get("kind") == "pool"):
             print(f"{pname} ({repo}): no bots, no fleet labels wanted")
             continue
         wanted = labels.desired(doc, pname)

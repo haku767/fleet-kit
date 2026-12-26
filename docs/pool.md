@@ -15,7 +15,7 @@ worker_uid = 1210      # optional: worker-1's uid, worker-2 gets the next one
 
 [projects.myapp]
 repo = "example/myapp"
-kind = "pool"          # no plan, no dev table: the pool builds and reviews it
+kind = "pool"          # no dev table: the pool builds and reviews it
 stacks = ["python-uv"]
 
 [defaults.dispatch]    # optional, these are the defaults
@@ -29,8 +29,23 @@ reviewer, if the file names one, keeps reviewing the projects that have a dev bo
 project is reviewed by the pool. Both forms can stand in one file, so a fleet moves a project
 at a time: drop its `dev` table, write `kind = "pool"`.
 
-Only the owner (and `ready_also`) may set `ready` in a pool project. The review App is not
+Only the owner (and `ready_also`, and a plan bot as below) may set `ready` in a pool project. The review App is not
 trusted there, also in a fleet with a reviewer: a worker in the role review holds it.
+
+A pool project may keep a **plan bot**: an account that plans in sessions with the owner, writes
+the issues and sets `ready`; it has no rounds, the pool reviews. It needs an App of its own,
+named in its table, because a worker in the role review holds the fleet's review App and who
+builds must not be able to hand out work:
+
+```toml
+[projects.myapp]
+kind = "pool"
+plan = { name = "myapp-plan", app = "example-fleet-plan" }
+```
+
+Make that App like the review App (Contents read; Issues and Pull requests read/write), install
+it on the project's repository only, and put its key beside the others. The token service gives
+the plan bot that App's token for its repository; `ready` from it is trusted in this project.
 
 ## Who does what
 

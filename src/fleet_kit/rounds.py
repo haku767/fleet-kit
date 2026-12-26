@@ -245,7 +245,8 @@ def apply(doc, machine, root="/", dry_run=False, systemctl=None, start=False):
         active = st.get("ActiveState") == "active"
         # a paused project's timers are off; so are a plan bot's own review rounds once the fleet
         # has a reviewer (the plan bot plans in sessions, the reviewer reviews)
-        why = "the project is paused" if p.get("paused") else "the fleet's reviewer reviews" if kind == "plan" and rv else None
+        why = ("the project is paused" if p.get("paused") else "the pool reviews" if kind == "plan" and p.get("kind") == "pool"
+               else "the fleet's reviewer reviews" if kind == "plan" and rv else None)
         if why:
             if enabled or active:
                 t.systemctl("disable", "--now", unit)

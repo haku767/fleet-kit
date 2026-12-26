@@ -370,10 +370,19 @@ def check(text, doc):
             elif kind == "pair" and not (isinstance(p.get("plan"), dict) and isinstance(p.get("dev"), dict)):
                 err(w, "kind pair has a plan bot and a dev bot")
             elif kind == "pool":
-                # the pool builds and reviews it: no bot of its own, a worker gets it from the dispatcher
+                # the pool builds and reviews it: no dev bot of its own, a worker gets it from the
+                # dispatcher. A plan bot may stand beside the pool (it plans in sessions, writes the
+                # issues and sets `ready`), with an App of its own: a worker in the role review
+                # holds the fleet's review App, and who builds must not be able to hand out work
                 pm = p.get("machine") or (bots_machines[0] if bots_machines else None)
-                if has_bots:
-                    err(w, "kind pool has no bots of its own: drop plan and dev (a worker of the pool takes the project)")
+                if isinstance(p.get("dev"), dict):
+                    err(w, "kind pool has no dev bot of its own: drop dev (a worker of the pool takes the project)")
+                plan = p.get("plan")
+                if isinstance(plan, dict):
+                    fleet_apps = [v for k, v in (apps or {}).items() if k in ("dev", "review") and isinstance(v, str)]
+                    if not isinstance(plan.get("app"), str) or not plan["app"] or plan["app"] in fleet_apps:
+                        err(w, "a plan bot beside the pool needs an App of its own (`app` in the plan table), "
+                               "not the fleet's dev or review App: the workers hold those")
                 if not p.get("stacks") and not p.get("test"):
                     err(w, "a project of the pool needs stacks (or its own test line)")
                 if "machine" not in p and len(bots_machines) > 1:

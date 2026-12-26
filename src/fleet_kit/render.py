@@ -265,7 +265,7 @@ def conf(fl, pname, p, kind, b, account, machine, worker=False):
             lines.append(f"box={q(fl.box_args(p, machine, account, pname if worker else None))}")
         knobs = dict(ROUND_DEFAULTS, **(defaults.get("round") or {}))
     else:   # plan (its own review rounds) or review (the fleet's reviewer, one conf per project)
-        dev = p.get("dev") if isinstance(p.get("dev"), dict) else {"name": account} if worker else None   # the pool writes with the fleet's dev App
+        dev = p.get("dev") if isinstance(p.get("dev"), dict) else {"name": account} if worker or p.get("kind") == "pool" else None   # the pool writes with the fleet's dev App
         lines += [f"app={q(fl.app(dev, 'dev') if dev else '')}", f"reviewer={q(fl.app(b, kind) + '[bot]')}",
                   f"ci={q(p.get('ci', 'yes'))}", f"ci_checks={q(fl.ci_checks(p))}",
                   f"review_note={q(p.get('review_note', ''))}"]
@@ -291,7 +291,7 @@ def lists(fl):
         ssh = [g for g, gv in fl.guards.items()
                if (fl.machines.get(gv.get("machine")) or {}).get("courier", {}).get("to") == mname]
         rounds = [a for _, p, kind, _, a, _ in mine if kind == "dev"]
-        reviews = [a for _, p, kind, _, a, _ in mine if kind == "plan"]
+        reviews = [a for _, p, kind, _, a, _ in mine if kind == "plan" and p.get("kind") != "pool"]   # the pool reviews its projects
         paused = [a for _, p, kind, _, a, _ in mine if p.get("paused")]
         rv = fl.reviewer if fl.reviewer and fl.reviewer.machine == mname else None
         if rv:
@@ -379,7 +379,8 @@ def machine_json(fl, mname):
         accounts.append({"account": acct, "name": b["name"], "uid": b.get("uid"), "kind": kind, "project": pname,
                          "repo": p.get("repo", ""), "home": home, "scratch": scratch, "linger": True, "inbox": True,
                          "paused": bool(p.get("paused")), "app": fl.app(b, kind)})
-        if not p.get("paused") and not (kind == "plan" and fl.reviewer):   # with a reviewer the plan bots' own review rounds are off
+        # with a reviewer the plan bots' own review rounds are off; beside the pool they never run
+        if not p.get("paused") and not (kind == "plan" and (fl.reviewer or p.get("kind") == "pool")):
             timers.append({"unit": f"bot-round@{acct}.timer" if kind == "dev" else f"bot-review@{acct}.timer",
                            "account": acct, "project": pname})
     if fl.reviewer and fl.reviewer.machine == mname:
