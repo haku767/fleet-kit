@@ -27,7 +27,7 @@
 # The round cannot merge or push to main: haku's ruleset on main (pull request and review
 # required, no bypass for Apps) is that fence, not the allowlist.
 # Logs: /srv/<bot>/log/round-<time>.log, `latest` points at the last one. State per issue:
-# work/<n>.state (attempts, branch, pr, aborted, fixes, fixed, fixed_review, busy); an issue with a state file is never picked
+# work/<n>.state (attempts, branch, pr, aborted, fixes, fixed, fixed_review, fixed_conflict, busy); an issue with a state file is never picked
 # as new again. One marked for the owner goes on when a trusted actor takes `needs-haku` off and
 # `ready` stays (step 1c), or with `bot-round retry <n>` in the account; to start one from
 # nothing, remove work/<n>.state and the worktree work/<n>.
@@ -129,7 +129,7 @@ if [ "${1:-}" = retry ]; then
   # the state is append-only and the last line of a key wins: an empty value is "unset"
   n=${2:?retry <issue number>}
   [ -f "$work/$n.state" ] || { echo "#$n: no state here" >&2; exit 1; }
-  state_set $n aborted ""; state_set $n fixed ""; state_set $n fixed_review ""; state_set $n fixes 0
+  state_set $n aborted ""; state_set $n fixed ""; state_set $n fixed_review ""; state_set $n fixed_conflict ""; state_set $n fixes 0
   # without a pull request the attempts start anew as well: with two on the count the next round
   # marked the issue again at once ("not marked; marking now") and never built it (2026-12-14)
   [ -n "$(state_get $n pr)" ] || state_set $n attempts 0
@@ -296,7 +296,7 @@ while read -r pr branch n; do
 done
 
 # 1. tidy: worktrees whose pull request is merged or closed; an open one may get a fix round
-fixn= fixreview=
+fixn= fixreview= fixconflict=
 for s in "$work"/*.state; do [ -f "$s" ] || continue
   n=${s##*/}; n=${n%.state}
   pr=$(state_get $n pr); [ -n "$pr" ] || continue
@@ -310,8 +310,8 @@ for s in "$work"/*.state; do [ -f "$s" ] || continue
   OPEN)
     # two queries: head and review need no extra App permission; the check runs need Checks: read
     # (an error lands in the round log)
-    set -- $(gh pr view "$pr" -R "$repo" --json headRefOid,reviewDecision --jq '.headRefOid + " " + (.reviewDecision // "NONE")' 2>>"$logfile" || echo "")
-    head=${1:-} decision=${2:-}
+    set -- $(gh pr view "$pr" -R "$repo" --json headRefOid,reviewDecision,mergeable --jq '.headRefOid + " " + (if (.reviewDecision // "") == "" then "NONE" else .reviewDecision end) + " " + (.mergeable // "UNKNOWN")' 2>>"$logfile" || echo "")
+    head=${1:-} decision=${2:-} mergeable=${3:-UNKNOWN}
     [ -n "$head" ] || continue
     aborted=$(state_get $n aborted)
     # the check runs of the head commit over REST (needs only Checks: read; gh's own rollup query
@@ -336,12 +336,17 @@ for s in "$work"/*.state; do [ -f "$s" ] || continue
         if [ "${2:-}" = "$head" ]; then review=$1; else review_old=$1; fi
       fi
     fi
-    say "#$n: PR $pr head $head review ${decision:-?}${review:+ ($review)}${review_old:+ ($review_old on an older head, waiting for the reviewer)} checks ${checks:-?}"
-    why=
+    say "#$n: PR $pr head $head review ${decision:-?}${review:+ ($review)}${review_old:+ ($review_old on an older head, waiting for the reviewer)} checks ${checks:-?} $mergeable"
+    why= conflict=
     # failing checks: once per head (the head after a fix push is a new one, so a fix that
     # breaks the checks gets another round, within the 3)
     [ "$checks" = FAILURE ] && [ "$(state_get $n fixed)" != "$head" ] && why="has failing checks"
     [ -n "$review" ] && [ "$review" != "$(state_get $n fixed_review)" ] && why="${why:+$why and }has a review asking for changes"
+    # a conflict with $main: once per head, approved or not (an approved pull request that
+    # cannot be merged was nobody's work). UNKNOWN is GitHub still computing: the next round
+    if [ "$mergeable" = CONFLICTING ] && [ "$(state_get $n fixed_conflict)" != "$head" ]; then
+      why="${why:+$why and }has merge conflicts with $main"; conflict=yes
+    fi
     # busy, for the slot count below: a pull request that still needs a dev round, or whose
     # checks are running. One waiting for a review or for haku's merge holds no slot (haku,
     # 2026-10-13; until 2026-10-18 every open pull request but an approved one counted, and
@@ -366,7 +371,7 @@ for s in "$work"/*.state; do [ -f "$s" ] || continue
       rc=-; mark_for_haku "$n" "Pull request #$pr still $why after $fixes fix rounds." "$log/fix-$n-$fixes"
       continue
     fi
-    fixn=$n fixpr=$pr fixhead=$head fixwhy=$why fixreview=$review fixes=$((fixes + 1)) ;;
+    fixn=$n fixpr=$pr fixhead=$head fixwhy=$why fixreview=$review fixconflict=$conflict fixes=$((fixes + 1)) ;;
   esac
 done
 
@@ -382,7 +387,15 @@ if [ -n "$fixn" ]; then
   # the branch may have moved on GitHub (a reviewer merged main into it)
   git fetch -q origin "$branch" && git merge -q --ff-only FETCH_HEAD 2>/dev/null || true
   worktree_checks
-  prompt="You are $name, working headless in the worktree $work/$n on branch $branch, the branch of pull request #$pr of $repo for issue #$n. The pull request $fixwhy${fixreview:+ (the latest review asking for changes is review $fixreview; answer that one)}. Read the pull request with its reviews and comments (gh pr view $pr --comments, gh api repos/$repo/pulls/$pr/reviews, gh api repos/$repo/pulls/$pr/comments) and the failed check logs (gh pr checks $pr, then gh run view <run id> --log-failed), fix the cause in this worktree, run the checks ($test_cmd), commit with the trailer 'Agent: $name' and push the branch. Do not open a new pull request; do not merge or rebase onto $main unless a review asks for it. Only what the reviews and checks ask for. If you cannot fix it, say why in a comment on the pull request signed '— $name (bot-round)' and stop without pushing. $harness"
+  # a conflict is the one case in which the round merges $main into the branch: a merge, never
+  # a rebase, so the push is an ordinary one and the reviews keep their commits
+  if [ -n "$fixconflict" ]; then
+    git fetch -q origin "$main" 2>/dev/null || true
+    merge_rule="The branch has merge conflicts with $main: run 'git merge origin/$main' in this worktree, resolve the conflicts so that both sides' changes stay (what $main gained since the branch started is not yours to drop), and commit the merge; never rebase, never force-push."
+  else
+    merge_rule="Do not merge or rebase onto $main unless a review asks for it."
+  fi
+  prompt="You are $name, working headless in the worktree $work/$n on branch $branch, the branch of pull request #$pr of $repo for issue #$n. The pull request $fixwhy${fixreview:+ (the latest review asking for changes is review $fixreview; answer that one)}. Read the pull request with its reviews and comments (gh pr view $pr --comments, gh api repos/$repo/pulls/$pr/reviews, gh api repos/$repo/pulls/$pr/comments) and the failed check logs (gh pr checks $pr, then gh run view <run id> --log-failed), fix the cause in this worktree, run the checks ($test_cmd), commit with the trailer 'Agent: $name' and push the branch. Do not open a new pull request. $merge_rule Only what the reviews, the checks and a conflict ask for. If you cannot fix it, say why in a comment on the pull request signed '— $name (bot-round)' and stop without pushing. $harness"
   run_claude "$log/fix-$n-$fixes" "$model" "$prompt"
   if not_logged_in "$log/fix-$n-$fixes"; then state_set $n fixes $((fixes - 1)); exit 0; fi
   rm -f pr-body.md
@@ -391,6 +404,7 @@ if [ -n "$fixn" ]; then
   # what this round answered: the head's checks and the review, whether or not it pushed
   state_set $n fixed "$fixhead"
   [ -z "$fixreview" ] || state_set $n fixed_review "$fixreview"
+  [ -z "$fixconflict" ] || state_set $n fixed_conflict "$fixhead"
   if [ "$newhead" != "$fixhead" ] && [ "$(git rev-parse FETCH_HEAD 2>/dev/null)" = "$newhead" ]; then
     say "#$n: fix pushed, the checks and the reviewer decide"; outcome=fix-pushed; exit 0
   fi
