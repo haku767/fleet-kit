@@ -4,10 +4,14 @@ under the token service's account: which projects of kind pool have work, which 
 this machine's pool are free, who gets what. It reads GitHub and writes nothing there: no
 label, no comment. It calls no model. What it writes is the assignment, a file per worker,
 
-  <assignments>/<worker>.json   {"worker": "worker-1", "project": "myapp", "role": "dev", "since": "2026-01-31T12:00:00Z"}
+  <assignments>/<worker>.json   {"worker": "worker-1", "project": "myapp", "role": "review", "since": "2026-01-31T12:00:00Z"}
+                                {"worker": "worker-2", "project": "myapp", "role": "dev", "since": "...", "item": ["build", 12], "key": "12"}
 
 which the token service reads: the worker gets the token of that project in that role and no
 other (fleet-tokend), and `worker-round` in the worker's account asks for it and runs the round.
+A dev assignment names its item, one issue to build or one pull request to fix (`key` is the
+issue it belongs to, for this script's own bookkeeping): the round does that and nothing else,
+so several workers can build in one project at once.
 
   fleet-dispatch [--file /etc/fleet/fleet.toml] [--socket /run/fleet/token.sock] [--machine <this host>]
                  [--assignments /var/lib/fleet/assignments] [--state /var/lib/fleet/dispatch.json] [--dry-run]
@@ -24,8 +28,12 @@ the free workers get the work that is there:
           (build), or a pull request of the dev App whose checks fail or whose latest review on
           the head asks for changes (fix)
 
-One worker per project and role, review before dev, the project that waited longest first. A
-worker that had the project in that role last gets it again when it is free (its clone, its
+Review is one worker per project; dev is one worker per item, as many items at once as there
+are free workers, and an issue is never held twice (a fix belongs to the issue its pull request
+closes). Review before dev; among dev items the projects take turns (every project's first
+item, then every project's second), the project served longest ago first, and within a project
+fixes before builds, `next` first among the builds, then the lowest number. A worker that had
+the issue last (for a review: the project) gets it again when it is free (its clone, its
 worktrees and what it knows of the pull requests are there); a review goes to another worker
 than the one that built last, when one is free. Work whose round changed nothing is not handed
 out again until GitHub shows something new: every demand has a signature (the issues, the
@@ -46,6 +54,9 @@ SINCE = "%Y-%m-%dT%H:%M:%SZ"
 ROLES = ("review", "dev")                                 # the order work is handed out in
 AGAIN = {None, "offline", "retry", "not-signed-in", "unposted", "stale", "failed"}   # outcomes after which unchanged work is tried again
 READY, LIVE, DECIDE = "ready", "live", "needs-haku"       # the labels bot-round goes by
+NEXT = "next"                                             # among the issues to build, these first (as bot-round orders them)
+KINDS = ("fix", "build")                                  # a dev assignment's item, in the order a project's items are handed out
+FORGET = 30 * 86400                                       # an issue's entry in the state goes this long after its work was last seen
 QUERY = """query($o:String!,$n:String!){repository(owner:$o,name:$n){
  issues(states:OPEN,labels:["%s"],first:100){nodes{number labels(first:30){nodes{name}}}}
  pullRequests(states:OPEN,first:50){nodes{number isDraft headRefOid mergeable author{login}
@@ -202,6 +213,31 @@ def demand(repo, dev_app, review_app):
     return out
 
 
+def dev_items(repo, items):
+    """The dev items of demand() one by one, in the order a project hands them out, each with the
+    key of the issue it belongs to: [(item, key)]. A fix belongs to the issue its pull request
+    closes (the lowest, when there are several), so the worker that built an issue is the one
+    known for its fixes and an issue is never two workers' at once; a pull request that closes
+    none is its own ("pr<number>")."""
+    prs = {pr["number"]: pr for pr in ((repo.get("pullRequests") or {}).get("nodes") or [])}
+    first = {i["number"]: NEXT not in {l["name"] for l in ((i.get("labels") or {}).get("nodes") or [])}
+             for i in ((repo.get("issues") or {}).get("nodes") or [])}
+    out = []
+    for item in items:
+        if item[0] == "fix":
+            closes = sorted(i["number"] for i in (((prs.get(item[1]) or {}).get("closingIssuesReferences") or {}).get("nodes") or []))
+            out.append((0, True, item[1], item, str(closes[0]) if closes else f"pr{item[1]}"))
+        else:
+            out.append((1, first.get(item[1], True), item[1], item, str(item[1])))
+    return [(item, key) for _, _, _, item, key in sorted(out, key=lambda x: x[:3])]
+
+
+def item_ok(item):
+    """An assignment's item as the rounds take it: ["build" | "fix", <number>]."""
+    return isinstance(item, list) and len(item) == 2 and item[0] in KINDS \
+        and isinstance(item[1], int) and not isinstance(item[1], bool) and item[1] > 0
+
+
 def signature(items):
     return hashlib.sha1(json.dumps(items, sort_keys=True).encode()).hexdigest()[:16]
 
@@ -220,7 +256,8 @@ def assignments_in(directory, workers):
         w = fn[:-5]
         a = read_json(os.path.join(directory, fn))
         ok = a and w in workers and a.get("worker") == w and isinstance(a.get("project"), str) \
-            and a.get("role") in ROLES and epoch(a.get("since")) is not None
+            and a.get("role") in ROLES and epoch(a.get("since")) is not None \
+            and ("item" not in a or (item_ok(a["item"]) and isinstance(a.get("key"), str)))
         out[w] = a if ok else None
     return out
 
@@ -231,7 +268,9 @@ def look(pool, assignments_dir, state, fetch, status_of, now=None, dry_run=False
     Returns (assignments after the look, the state to keep, the summary)."""
     now = time.time() if now is None else now
     held = assignments_in(assignments_dir, pool.workers)
-    last = dict(state.get("last") or {})       # "<project>/<role>": {worker, outcome, signature, at}
+    # "<project>/<role>": {worker, outcome, signature, at}, and for dev also per issue,
+    # "<project>/dev#<key>": the same for the item that was handed out for that issue last
+    last = dict(state.get("last") or {})
     notes = []
 
     def take_back(w, why, outcome=None):
@@ -239,7 +278,8 @@ def look(pool, assignments_dir, state, fetch, status_of, now=None, dry_run=False
         say(f"{w}: taken back ({why})" + (f": {a['project']} {a['role']}" if a else ""))
         if a:
             key = f"{a['project']}/{a['role']}"
-            last[key] = dict(last.get(key) or {}, worker=w, outcome=outcome, at=now_iso(now))
+            for k in [key] + ([f"{key}#{a['key']}"] if a.get("item") else []):
+                last[k] = dict(last.get(k) or {}, worker=w, outcome=outcome, at=now_iso(now))
         if not dry_run:
             try:
                 os.unlink(os.path.join(assignments_dir, f"{w}.json"))
@@ -268,54 +308,91 @@ def look(pool, assignments_dir, state, fetch, status_of, now=None, dry_run=False
             notes.append(f"{pn}: no App for its owner in [apps]")
             continue
         try:
-            d = demand(fetch(pn), dev_app, review_app)
+            repo = fetch(pn)
+            d = demand(repo, dev_app, review_app)
         except (urllib.error.URLError, OSError, ValueError, KeyError, TimeoutError) as e:
             notes.append(f"{pn}: GitHub did not answer ({str(e)[:160]}); no new work for it in this look")
             continue
-        for role in ROLES:
-            key = f"{pn}/{role}"
-            if not d[role]:
-                # the work is gone (built, merged, or marked for the owner): what comes back later
-                # is new, also when it names the same issue. Without this an issue whose mark the
-                # owner took off again kept the signature of the round that ended stuck and was
-                # never handed out again
-                if (last.get(key) or {}).get("signature"):
-                    last[key] = dict(last[key], signature=None)
-                continue
-            if any(a["project"] == pn and a["role"] == role for a in held.values()):
-                continue
-            sig = signature(d[role])
+        # review: one worker per project
+        key = f"{pn}/review"
+        if not d["review"]:
+            # the work is gone (built, merged, or marked for the owner): what comes back later
+            # is new, also when it names the same issue. Without this an issue whose mark the
+            # owner took off again kept the signature of the round that ended stuck and was
+            # never handed out again
+            if (last.get(key) or {}).get("signature"):
+                last[key] = dict(last[key], signature=None)
+        elif not any(a["project"] == pn and a["role"] == "review" for a in held.values()):
+            sig = signature(d["review"])
             before = last.get(key) or {}
             if before.get("signature") == sig and before.get("outcome") not in AGAIN:
-                notes.append(f"{pn} {role}: nothing new since the round that ended {before.get('outcome')}")
+                notes.append(f"{pn} review: nothing new since the round that ended {before.get('outcome')}")
+            else:
+                waiting.append({"project": pn, "role": "review", "items": d["review"], "signature": sig, "key": key, "turn": 0})
+        # dev: one worker per item. The signature is the project's whole dev demand: an item's
+        # round may have ended idle for a reason another item shows (the label's actor, a pull
+        # request that came in between), so news anywhere in the project lets it be tried again
+        key = f"{pn}/dev"
+        items = dev_items(repo, d["dev"])
+        there = {f"{key}#{k}" for _, k in items}
+        for k in [k for k in last if k.startswith(key + "#") and k not in there]:
+            # gone, as above; and forgotten for good after a while (the worker's worktree is long tidied)
+            if now - (epoch(last[k].get("at")) or 0) > FORGET:
+                del last[k]
+            elif last[k].get("signature"):
+                last[k] = dict(last[k], signature=None)
+        if not items and (last.get(key) or {}).get("signature"):
+            last[key] = dict(last[key], signature=None)
+        mine = [a for a in held.values() if a["project"] == pn and a["role"] == "dev"]
+        if any(not a.get("item") for a in mine):
+            continue   # an assignment of the whole project's dev work (an older dispatcher's): until it has ended
+        busy = {a["key"] for a in mine}
+        sig = signature(d["dev"])
+        turn = len(mine)   # what a project holds already counts in the turn-taking
+        for item, k in items:
+            if k in busy:
                 continue
-            waiting.append({"project": pn, "role": role, "items": d[role], "signature": sig})
+            busy.add(k)   # two pull requests for one issue: one at a time
+            before = last.get(f"{key}#{k}") or {}
+            if before.get("signature") == sig and before.get("outcome") not in AGAIN:
+                notes.append(f"{pn} dev {item[0]} {item[1]}: nothing new since the round that ended {before.get('outcome')}")
+                continue
+            waiting.append({"project": pn, "role": "dev", "items": [item], "signature": sig, "key": f"{key}#{k}", "turn": turn})
+            turn += 1
 
-    # 3. hand out: review before dev, the pair that was served longest ago first
-    waiting.sort(key=lambda x: (ROLES.index(x["role"]), (last.get(f"{x['project']}/{x['role']}") or {}).get("at") or "", x["project"]))
+    # 3. hand out: review before dev, the projects in turns, the one served longest ago first
+    # (sorted() is stable: within a project and turn the order of dev_items stays)
+    waiting.sort(key=lambda x: (ROLES.index(x["role"]), x["turn"], (last.get(f"{x['project']}/{x['role']}") or {}).get("at") or "", x["project"]))
     free = [w for w in pool.workers if w not in held]
+    known = lambda x: (last.get(x["key"]) or {}).get("worker")
     left = []
-    for x in waiting:
-        key = f"{x['project']}/{x['role']}"
+    for n, x in enumerate(waiting):
         if not free:
             left.append(x)
             continue
-        same = (last.get(key) or {}).get("worker")
+        same = known(x)
         builder = (last.get(f"{x['project']}/dev") or {}).get("worker") if x["role"] == "review" else None
         others = [w for w in free if w != builder] or free
-        w = same if same in others else others[0]
+        # not the worker a later piece of work would come back to, when there is another
+        wanted = {known(y) for y in waiting[n + 1:]}
+        w = same if same in others else ([w for w in others if w not in wanted] or others)[0]
         free.remove(w)
         a = {"worker": w, "project": x["project"], "role": x["role"], "since": now_iso(now)}
+        if x["role"] == "dev":
+            a["item"], a["key"] = x["items"][0][:2], x["key"].split("#", 1)[1]
         held[w] = a
-        last[key] = {"worker": w, "outcome": None, "signature": x["signature"], "at": now_iso(now)}
+        for k in {x["key"], f"{x['project']}/{x['role']}"}:
+            last[k] = {"worker": w, "outcome": None, "signature": x["signature"], "at": now_iso(now)}
         say(f"{w}: {x['project']} {x['role']} ({', '.join(' '.join(str(v) for v in i[:2]) for i in x['items'])})")
         if not dry_run:
             write_json(os.path.join(assignments_dir, f"{w}.json"), a, 0o600)
     for n in notes:
         say(n)
     summary = {"at": now_iso(now), "machine": pool.machine,
-               "workers": {w: ({k: held[w][k] for k in ("project", "role", "since")} if held.get(w) else None) for w in pool.workers},
-               "waiting": [{"project": x["project"], "role": x["role"], "items": len(x["items"])} for x in left],
+               "workers": {w: ({k: held[w][k] for k in ("project", "role", "since", "item") if k in held[w]} if held.get(w) else None)
+                           for w in pool.workers},
+               "waiting": [{"project": p, "role": r, "items": sum(len(x["items"]) for x in left if (x["project"], x["role"]) == (p, r))}
+                           for p, r in dict.fromkeys((x["project"], x["role"]) for x in left)],
                "notes": notes}
     return held, {"last": last}, summary
 

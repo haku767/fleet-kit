@@ -4,7 +4,9 @@
 #   worker-round            ask the token service for this account's assignment; none: end, nothing
 #                           runs and no model is called. One: the round of that role for that
 #                           project, `bot-round --project <p>` (dev) or `bot-review --project <p>`
-#                           (review), once per assignment
+#                           (review), once per assignment. A dev assignment that names its item
+#                           (one issue to build, one pull request to fix) is that and nothing
+#                           else: `bot-round --project <p> --only build|fix <number>`
 #   worker-round status     the assignment, and the last one this account worked on
 # A worker has no project of its own: the dispatcher (fleet-dispatch, the token service's
 # account) writes who gets what, the token service gives this account the token of that project
@@ -31,10 +33,16 @@ fi
 
 # no work, no round: a worker that has nothing does nothing
 a=$(fleet-token assignment 2>/dev/null) || exit 0
-# shellcheck disable=SC2086  # three words: project, role, since
+# shellcheck disable=SC2086  # three words: project, role, since; two more when it names an item
 set -- $a
-project=${1:-} role=${2:-} since=${3:-}
+project=${1:-} role=${2:-} since=${3:-} kind=${4:-} number=${5:-}
 case $project in ""|*[!A-Za-z0-9_-]*) echo "worker-round: the assignment names no project ($a)" >&2; exit 2 ;; esac
+only=
+if [ -n "$kind" ]; then
+  case $kind in build|fix) ;; *) echo "worker-round: the assignment names an item this script does not know ($a)" >&2; exit 2 ;; esac
+  case $number in ""|*[!0-9]*) echo "worker-round: the assignment's item has no number ($a)" >&2; exit 2 ;; esac
+  only="--only $kind $number"
+fi
 [ "$(cat "$done_file" 2>/dev/null)" != "$a" ] || exit 0   # worked already; the dispatcher's turn
 
 conf_ok() {   # as in bot-round: root's, not writable by group or others, same for its directory
@@ -75,8 +83,9 @@ status_write; trap finish EXIT
 # git and gh act as the App of this role (the dev App writes, the review App reviews): the
 # token service answers by the assignment, so the identity follows it
 fleet-token setup >/dev/null
+# shellcheck disable=SC2086  # $only: nothing, or the three words checked above
 case $role in
-dev) bot-round --project "$project" ;;
+dev) bot-round --project "$project" $only ;;
 review) bot-review --project "$project" ;;
 *) echo "worker-round: no round for the role $role yet ($project)" >&2; exit 3 ;;
 esac

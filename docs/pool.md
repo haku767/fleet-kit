@@ -77,9 +77,26 @@ project under `<scratch_root>/<worker>/<project>/`. Nothing is shared between wo
   the fix round merges the main branch into the branch, never rebases, and the new head is
   reviewed again; while GitHub has not computed whether it merges, it is no work).
 
-One worker per project and role at a time, review before dev, the project that waited longest
-first. The worker that had a project in a role last gets it again when it is free; a review goes
-to another worker than the one that built last, when one is free.
+Review is one worker per project. Dev work is handed out **per item**: one `ready` issue to
+build or one pull request to fix, as many at once as there are free workers, so several workers
+build in one project at the same time. The assignment names the item,
+
+    {"worker": "worker-2", "project": "myapp", "role": "dev", "since": "…", "item": ["build", 12], "key": "12"}
+
+the token service passes it on (`fleet-token assignment` prints `myapp dev <since> build 12`),
+and `worker-round` starts `bot-round --project myapp --only build 12` (or `--only fix <pull
+request>`): a round that does exactly that or ends `idle`. An issue is never two workers' at
+once: a fix belongs to the issue its pull request closes (`key`), and waits while that issue is
+still held.
+
+The order: review before dev. Among dev items the projects take turns (every project's first
+item, then every project's second; what a project holds already counts), the project served
+longest ago first; within a project fixes before builds, `next` first among the builds, then
+the lowest number. The worker that had an issue last gets its next item when it is free (its
+worktree is there), otherwise any free worker takes it and adopts the pull request; a review
+goes to another worker than the one that built last, when one is free. There is no limit per
+project: the pool's size is the limit. Whoever sets `ready` on several issues at once chooses
+issues that do not touch the same files; a conflict that happens anyway is fix work.
 
 **An assignment is one round.** When it has ended the dispatcher takes the file back at its
 next look and hands out what is there then, to whoever is free. Work whose round changed
@@ -105,7 +122,7 @@ request gets and when the owner is called stay with `bot-round` and `bot-review`
 - The roles `test` and `deploy` exist in the token service; the dispatcher hands out `dev` and
   `review` only, and `worker-round` has no round for the other two.
 - A round's state (attempts per issue, reviews per pull request) is the worker's own. The
-  dispatcher keeps a project with the worker that had it; when another worker takes over, it
-  adopts the open pull requests from GitHub and starts its own count.
+  dispatcher keeps an issue with the worker that had it; when another worker takes over, it
+  adopts the pull request from GitHub and starts its own count.
 - The page does not show the pool yet (`status/dispatch.json` and the workers' status files are
   there for it).

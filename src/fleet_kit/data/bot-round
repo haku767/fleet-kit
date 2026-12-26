@@ -10,6 +10,12 @@
 #   bot-round --project <p> [...]  the same as a worker of the pool for project <p> (worker-round
 #                        starts it; conf <account>.<p>.dev.conf, clone ~/<repository>, state and
 #                        worktrees under work/<p>/)
+#   bot-round [--project <p>] --only build <n> | --only fix <pr>
+#                        one round for exactly that: issue n is built, or pull request pr gets its
+#                        fix round, or the round ends idle. The pool's dispatcher names the item
+#                        (worker-round passes it on), so several workers can work in one project
+#                        at once without taking the same thing; the count of busy worktrees does
+#                        not hold such a round back, the dispatcher decides how much runs
 # Everything is derived from the account it runs as. Installed root-owned, so the bot cannot
 # widen what a round may do; the allowlist below is the round's, the house rules the bot's.
 #
@@ -62,6 +68,13 @@ case ${1:-} in
   for_project=$2; shift 2 ;;
 esac
 case $for_project in *[!A-Za-z0-9_-]*) echo "bot-round: --project takes a project name" >&2; exit 2 ;; esac
+only='' only_n=''
+case ${1:-} in
+--only)
+  case ${2:-} in build|fix) ;; *) echo "bot-round --only build <issue> | --only fix <pull request>" >&2; exit 2 ;; esac
+  case ${3:-} in ""|*[!0-9]*) echo "bot-round --only $2 <number>" >&2; exit 2 ;; esac
+  only=$2 only_n=$3; shift 3 ;;
+esac
 export BOT_ROUND_PROJECT="$for_project"
 conf=/etc/fleet/bots/$me${for_project:+.$for_project.dev}.conf
 [ -f "$conf" ] || { echo "bot-round: no $conf: this account is not a dev bot in fleet.toml (a worker of the pool: not for this project), or fleet apply conf has not run" >&2; exit 2; }
@@ -144,7 +157,7 @@ if [ "${1:-}" = drop ]; then
   rm -f "$work/$n.state"; git worktree prune
   echo "#$n dropped; the next round may pick it again if it is still ready"; exit 0
 fi
-[ $# -eq 0 ] || { echo "usage: bot-round [--project <p>] [status | drop <n> | retry <n>]" >&2; exit 2; }
+[ $# -eq 0 ] || { echo "usage: bot-round [--project <p>] [--only build <n> | --only fix <pr> | status | drop <n> | retry <n>]" >&2; exit 2; }
 
 logfile=$log/round-$(date -u +%Y%m%d-%H%M%S).log
 ln -sf "$logfile" "$log/latest"
@@ -279,6 +292,8 @@ gh pr list -R "$repo" --state open --limit 50 --json number,author,headRefName,c
         "\(.number) \(.headRefName) \(.closingIssuesReferences[0].number)"' 2>>"$logfile" |
 while read -r pr branch n; do
   [ -n "$n" ] && [ ! -f "$work/$n.state" ] || continue
+  # a round for one item adopts that pull request and no other: the rest is other workers' work
+  case $only in build) continue ;; fix) [ "$pr" = "$only_n" ] || continue ;; esac
   say "#$n: pull request $pr on $branch has no state here, adopting it"
   # a session (haku's `bot <name>`) may have the branch checked out in the clone itself: git
   # refuses a second checkout and the round died on it, 2026-10-16 (one issue, three
@@ -352,6 +367,8 @@ for s in "$work"/*.state; do [ -f "$s" ] || continue
     # 2026-10-13; until 2026-10-18 every open pull request but an approved one counted, and
     # three waiting ones blocked three issues for a day; the plan bot)
     if [ -n "$why" ] || [ "$checks" = PENDING ]; then state_set $n busy yes; else state_set $n busy no; fi
+    # a round for one item: only that pull request may get the fix round
+    case $only in build) continue ;; fix) [ "$pr" = "$only_n" ] || continue ;; esac
     [ -n "$why" ] && [ -z "$fixn" ] || continue
     # marked for haku after a fix round that pushed nothing or after 3 of them: the mark holds
     # for that state of the pull request only. A new review asking for changes on the current
@@ -415,6 +432,13 @@ if [ -n "$fixn" ]; then
   exit 0
 fi
 
+# a round for one pull request that found nothing to fix on it (answered already for this head, or
+# GitHub shows something else by now) ends here: it builds nothing
+if [ "$only" = fix ]; then
+  [ "$outcome" != running ] || { say "pull request $only_n needs no fix round here"; outcome=idle what="PR $only_n: no fix round to do"; }
+  exit 0
+fi
+
 # 1c. an issue this account marked for the owner before it had a pull request, whose mark has
 # been taken off again while `ready` stays: that is the owner's word to go on, what `bot-round
 # retry` is inside the account (a worker of a pool has nobody who calls that). Only when the
@@ -446,6 +470,7 @@ done
 pick=
 for s in "$work"/*.state; do [ -f "$s" ] || continue
   n=${s##*/}; n=${n%.state}
+  [ -z "$only" ] || [ "$n" = "$only_n" ] || continue
   [ -z "$(state_get $n pr)" ] && [ -z "$(state_get $n aborted)" ] || continue
   attempts=$(state_get $n attempts); attempts=${attempts:-0}
   if [ "$attempts" -ge 2 ]; then
@@ -469,7 +494,7 @@ if [ -z "$pick" ]; then
     if [ -z "$(state_get "$wn" pr)" ]; then [ -n "$(state_get "$wn" aborted)" ] || have=$((have + 1))
     elif [ "$(state_get "$wn" busy)" = yes ]; then have=$((have + 1)); fi
   done
-  if [ "$have" -ge "$max" ]; then say "$have of $max worktrees busy, nothing started"; outcome=idle what="$have of $max worktrees busy"; exit 0; fi
+  if [ -z "$only" ] && [ "$have" -ge "$max" ]; then say "$have of $max worktrees busy, nothing started"; outcome=idle what="$have of $max worktrees busy"; exit 0; fi
 
   # 3. else the next ready issue a trusted actor set, not in work yet
   # `live`: needs the owner's desktop (a GPU, a display), no round can do it; the plan bot sets it.
@@ -479,6 +504,7 @@ if [ -z "$pick" ]; then
   for n in $(gh issue list -R "$repo" --label ready --state open --limit 50 --json number,labels \
              --jq '[.[] | select(.labels | map(.name) | index("live") | not)'"${for_project:+ | select(.labels | map(.name) | index(\"needs-haku\") | not)}"']
                    | sort_by([(.labels | map(.name) | index("next") | not), .number]) | .[].number'); do
+    [ -z "$only" ] || [ "$n" = "$only_n" ] || continue
     [ -f "$work/$n.state" ] && continue
     case $in_pr in *" $n "*) say "#$n: an open pull request already names it, left alone"; continue ;; esac
     # all pages (gh refuses --slurp together with --jq, so jq runs after it)
@@ -499,7 +525,7 @@ if [ -z "$pick" ]; then
     pick=$n
     break
   done
-  [ -n "$pick" ] || { say "no ready issue to build"; outcome=idle what="no ready issue"; exit 0; }
+  [ -n "$pick" ] || { say "no ready issue to build${only:+ (asked for #$only_n: not ready, not trusted, in a pull request, or in work here already)}"; outcome=idle what="no ready issue"; exit 0; }
 fi
 n=$pick
 size=$(gh issue view "$n" -R "$repo" --json labels --jq '[.labels[].name | select(startswith("size:"))][0] // ""')
