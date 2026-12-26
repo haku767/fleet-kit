@@ -75,6 +75,12 @@ class RenderTests(unittest.TestCase):
         for line in ("kind='review'", "app='example-fleet-dev'", "reviewer='example-fleet-review[bot]'"):
             self.assertIn(line, review)
 
+    def test_a_fleet_with_a_reviewer_does_not_trust_its_app_in_the_pool(self):
+        # a mixed fleet: the reviewer's App is the one a worker holds in the role review
+        mixed = POOL.replace('owner = "example"', 'owner = "example"\nreviewer = { name = "fleet-review", machine = "box", uid = 1200 }', 1)
+        files = render.render(tomllib.loads(mixed))
+        self.assertIn("trusted='example'", files["bots/worker-2.myapp.dev.conf"])
+
     def test_fleet_json_carries_the_pool(self):
         d = json.loads(self.files["machines/box/fleet.json"])
         self.assertEqual(d["pool"]["workers"], ["worker-1", "worker-2"])
