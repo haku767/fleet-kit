@@ -104,7 +104,9 @@ class Fleet:
             for kind in ("plan", "dev"):
                 b = p.get(kind)
                 if isinstance(b, dict) and b.get("name"):
-                    self.add(b.get("account") or b["name"], kind, pname, p.get("repo", ""), [])
+                    # a plan bot's own App (`app` in its table) is the fourth field; a dev bot has none here
+                    own = [b["app"]] if kind == "plan" and isinstance(b.get("app"), str) and b["app"] else []
+                    self.add(b.get("account") or b["name"], kind, pname, p.get("repo", ""), own)
         r = (doc.get("fleet") or {}).get("reviewer")
         if isinstance(r, dict) and r.get("name"):
             self.add(r.get("account") or r["name"], "review", "*", "", [])
@@ -210,8 +212,10 @@ class Fleet:
             slug = self.slug_for("dev", owner)
             return (slug, [name], WRITE) if slug else f"no App for {owner} in [apps]"
         if kind == "plan":
+            # its own App when its table names one (a plan bot beside the pool must have one:
+            # the workers hold the review App), else the fleet's review App; its repository only
             owner, name = repo.split("/", 1)
-            slug = self.slug_for("review", owner)
+            slug = writes[0] if writes and owner.lower() == self.owner.lower() else self.slug_for("review", owner)
             return (slug, [name], REVIEW) if slug else f"no App for {owner} in [apps]"
         if kind == "review":
             repos = [p.get("repo", "") for p in self.projects.values() if isinstance(p.get("dev"), dict) and not p.get("paused")]

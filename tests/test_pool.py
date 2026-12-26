@@ -29,6 +29,39 @@ def errors(text):
     return [str(f) for f in model.check(text, tomllib.loads(text)) if f.level == "error"]
 
 
+PLAN = 'kind = "pool"\nstacks = ["python-uv"]\nci = "no"\nplan = { name = "myapp-plan", app = "example-fleet-plan", uid = 1220 }'
+WITH_PLAN = POOL.replace('kind = "pool"\nstacks = ["python-uv"]\nci = "no"', PLAN, 1)
+
+
+class PlanBesideThePoolTests(unittest.TestCase):
+    """A pool project may have a plan bot: an account that plans in sessions and sets `ready`,
+    with an App of its own (the workers hold the fleet's two)."""
+
+    def test_the_file(self):
+        self.assertEqual(errors(WITH_PLAN), [])
+        for bad in ('plan = { name = "myapp-plan" }', 'plan = { name = "myapp-plan", app = "example-fleet-review" }',
+                    'plan = { name = "myapp-plan", app = "example-fleet-dev" }'):
+            e = errors(POOL.replace('kind = "pool"\nstacks = ["python-uv"]\nci = "no"', 'kind = "pool"\nstacks = ["python-uv"]\nci = "no"\n' + bad, 1))
+            self.assertTrue(any("needs an App of its own" in x for x in e), (bad, e))
+
+    def test_the_render(self):
+        files = render.render(tomllib.loads(WITH_PLAN))
+        self.assertIn("trusted='example example-fleet-plan[bot]'", files["bots/worker-1.myapp.dev.conf"])
+        self.assertIn("trusted='example'", files["bots/worker-1.tools.dev.conf"])
+        d = json.loads(files["machines/box/fleet.json"])
+        acc = {a["account"]: a for a in d["accounts"]}
+        self.assertEqual((acc["myapp-plan"]["kind"], acc["myapp-plan"]["app"], acc["myapp-plan"]["uid"]), ("plan", "example-fleet-plan", 1220))
+        self.assertEqual([t for t in d["timers"] if t["account"] == "myapp-plan"], [])   # the pool reviews
+        self.assertIn("review_bots=''", files["machines/box/lists.sh"])
+        self.assertIn("reviewer='example-fleet-plan[bot]'", files["bots/myapp-plan.conf"])
+        self.assertIn("app='example-fleet-dev'", files["bots/myapp-plan.conf"])
+
+    def test_the_token_is_its_own_apps(self):
+        td = load("fleet_tokend")
+        fleet = td.Fleet(tomllib.loads(WITH_PLAN), getpwnam=lambda n: {"myapp-plan": 1220}[n])
+        self.assertEqual(fleet.grant(1220), ("example-fleet-plan", ["myapp"], td.REVIEW))
+
+
 class FileTests(unittest.TestCase):
     def test_the_example_is_clean(self):
         self.assertEqual([str(f) for f in model.check(POOL, tomllib.loads(POOL))], [])
@@ -37,7 +70,7 @@ class FileTests(unittest.TestCase):
 
     def test_a_pool_project_has_no_bots_and_needs_workers_and_apps(self):
         e = errors(POOL.replace('kind = "pool"\nstacks = ["python-uv"]\nci = "no"', 'kind = "pool"\nstacks = ["python-uv"]\nci = "no"\ndev = { name = "myapp-dev" }'))
-        self.assertTrue(any("kind pool has no bots of its own" in x for x in e), e)
+        self.assertTrue(any("kind pool has no dev bot of its own" in x for x in e), e)
         e = errors(POOL.replace("workers = 2 ", "workers = 0 "))
         self.assertTrue(any("needs a worker pool" in x and "machines.box" in x for x in e), e)
         e = errors(POOL.replace('review = "example-fleet-review"', "#"))
