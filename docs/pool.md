@@ -125,7 +125,8 @@ request gets and when the owner is called stay with `bot-round` and `bot-review`
   dispatcher keeps an issue with the worker that had it; when another worker takes over, it
   adopts the pull request from GitHub and starts its own count.
 - The page's JSON carries the pool, the page itself does not draw it yet: `fleet.json` has
-  `pool` on a machine with workers, `{at, workers, waiting, notes, timer}`. A worker there is
+  `pool` on a machine with workers, `{at, projects, workers, waiting, notes, timer}` (`projects`: the pool's here, by the names
+  the page's `projects` have). A worker there is
   `{name, state, assignment, round, cost_today, rounds_today}`: `assignment` is what the
   dispatcher's last look gave it (`project`, `role`, `since`, for dev the `item`), `round` the
   last round the worker ran or runs (`project`, `role`, `started`, `ended`, `outcome`, and from

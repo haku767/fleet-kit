@@ -416,8 +416,8 @@ class CollectTests(unittest.TestCase):
         self.run.timers["fleet-dispatch.timer"] = "active"
         data, _ = self.collect()
         pool = data["pool"]
-        self.assertEqual((pool["at"], pool["waiting"], len(pool["notes"]), pool["timer"]["active"]),
-                         ("2026-01-31T12:00:00Z", [{"project": "notes", "role": "dev", "items": 2}], 1, True))
+        self.assertEqual((pool["at"], pool["projects"], pool["waiting"], len(pool["notes"]), pool["timer"]["active"]),
+                         ("2026-01-31T12:00:00Z", ["notes"], [{"project": "notes", "role": "dev", "items": 2}], 1, True))
         w1, w2, w3 = pool["workers"]
         self.assertEqual((w1["state"], w1["assignment"]["item"], w1["round"]["what"], w1["round"]["outcome"]), ("working", ["build", 12], "#12 attempt 1", "running"))
         self.assertEqual((w1["cost_today"], w1["rounds_today"]), (1.75, 2))

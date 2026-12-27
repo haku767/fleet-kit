@@ -413,7 +413,7 @@ class Collector:
             workers.append(one)
         waiting = [{"project": short(x.get("project")), "role": x.get("role"), "items": x.get("items")}
                    for x in d.get("waiting") or [] if isinstance(x, dict)]
-        return {"at": d.get("at"), "workers": workers, "waiting": waiting,
+        return {"at": d.get("at"), "projects": list(cfg.pool_projects.values()), "workers": workers, "waiting": waiting,
                 "notes": [str(n) for n in d.get("notes") or []], "timer": self.timer("fleet-dispatch.timer")}
 
     def report(self, host):
