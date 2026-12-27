@@ -74,7 +74,9 @@ finish() {
   *) f=$agents_dir/status/$me-$project-review.json ;;
   esac
   o=$(jq -r --arg t "$started" 'select(.started >= $t) | .outcome // empty' "$f" 2>/dev/null || true)
-  if [ -n "$o" ] && [ "$o" != running ]; then outcome=$o; else outcome=failed; fi
+  # running, build, fix, review say what a round is doing, not how it ended: one that left such
+  # a word behind died in the middle (killed, out of memory), and its work is tried again
+  case $o in ""|running|build|fix|review) outcome=failed ;; *) outcome=$o ;; esac
   status_write "$(date -u +%FT%TZ)"
 }
 mkdir -p "${done_file%/*}"

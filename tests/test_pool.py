@@ -606,6 +606,18 @@ class WorkerRoundTests(unittest.TestCase):
         self.assertEqual((st["role"], st["outcome"], st["rc"]), ("review", "failed", "7"))
         self.assertIn("ended", st)
 
+    def test_a_round_that_dies_in_the_middle_of_its_work_is_failed_too(self):
+        # the round wrote what it works on (`status_write now`) and was killed: no outcome follows
+        for role, word, f in (("dev", "build", "worker-1-round.json"), ("dev", "fix", "worker-1-round.json"),
+                              ("review", "review", "worker-1-myapp-review.json")):
+            body = f'printf \'{{"started":"9999","outcome":"{word}"}}\' > {self.agents}/status/{f}\nkill -9 $$\n'
+            for name in ("bot-round", "bot-review"):
+                (self.home / ".local/bin" / name).write_text("#!/bin/sh\n" + body)
+            self.assignment.write_text(f"myapp {role} 2026-01-31T12:0{len(word)}:00Z\n")   # a new assignment each time
+            self.assertEqual(self.run_round().returncode, 137, word)
+            st = self.status()
+            self.assertEqual((st["role"], st["outcome"], st["rc"]), (role, "failed", "137"), word)
+
     def test_a_role_without_a_round_and_a_bad_project(self):
         self.assignment.write_text("myapp deploy 2026-01-31T12:00:00Z\n")
         r = self.run_round()
