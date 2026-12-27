@@ -88,6 +88,8 @@ class Config:
     fleet_token: str = FLEET_TOKEN
     gh: str = field(default_factory=find_gh)
     paused: list = field(default_factory=list)   # short names of the projects with `paused = true`
+    workers: list = field(default_factory=list)  # this machine's pool: worker-1 to worker-n
+    pool_projects: dict = field(default_factory=dict)   # the pool's projects here: name in the file -> short name
 
     @property
     def status(self):
@@ -148,7 +150,8 @@ def config(doc, machine=None, out=None, fleet_token=None):
                   knobs={k: v for k, v in page.items() if isinstance(v, dict) and k != "labels"},
                   projects=projects, bots=bots, owner_app=owner_app, machines=list(fl.machines),
                   fleet_token=fleet_token or FLEET_TOKEN,
-                  paused=[short[pn] for pn, p in fl.projects.items() if p.get("paused")])
+                  paused=[short[pn] for pn, p in fl.projects.items() if p.get("paused")],
+                  workers=list(fl.workers(machine)), pool_projects={pn: short[pn] for pn, _ in fl.pool_projects(machine)})
 
 
 def now_iso():
@@ -368,6 +371,50 @@ class Collector:
             unit = {"round": f"bot-round@{b['account']}.timer", "review": f"bot-review@{b['account']}.timer"}[b["rounds"]]
             out["timer"] = self.timer(unit)
         return out
+
+    def pool(self):
+        """This machine's worker pool: who holds which project in which role and for which item, how
+        that round goes, what waits for a free worker. The dispatcher's summary (`dispatch.json`)
+        says who holds what, a worker's own files say how far it is: `<worker>-worker.json` (the
+        assignment it started on, and when that round ended) and the round's status file beside
+        it (what it does, what it cost). None on a machine without workers."""
+        cfg = self.cfg
+        if not cfg.workers:
+            return None
+        d = read_json(cfg.status / "dispatch.json")
+        d = d if isinstance(d, dict) else {}
+        held = d.get("workers") if isinstance(d.get("workers"), dict) else {}
+        short = lambda pn: cfg.pool_projects.get(pn, pn)
+        workers = []
+        for w in cfg.workers:
+            a = held.get(w) if isinstance(held.get(w), dict) else None
+            ws = read_json(cfg.status / f"{w}-worker.json")
+            ws = ws if isinstance(ws, dict) else None
+            one = {"name": w, "state": "free", "assignment": None, "round": None}
+            if a:
+                one["assignment"] = {"project": short(a.get("project")), "role": a.get("role"), "since": a.get("since")}
+                if isinstance(a.get("item"), list):
+                    one["assignment"]["item"] = a["item"][:2]
+            if ws and ws.get("project") in cfg.pool_projects and ws.get("role") in ("dev", "review"):   # the name is part of a path below
+                r = {"project": short(ws["project"]), "role": ws["role"], "started": ws.get("started"), "ended": ws.get("ended"),
+                     "outcome": ws.get("outcome")}
+                rs = read_json(cfg.status / (f"{w}-round.json" if ws["role"] == "dev" else f"{w}-{ws['project']}-review.json"))
+                if isinstance(rs, dict) and str(rs.get("started") or "") >= str(ws.get("started") or "~"):   # this round's word, not an older one's
+                    r.update({k: rs.get(k) for k in ("what", "cost_usd", "turns", "signed_in")})
+                one["round"] = r
+            if a:
+                mine = ws is not None and all(ws.get(k) == a.get(k) for k in ("project", "role", "since"))
+                one["state"] = "assigned" if not mine else "ended" if ws.get("ended") else "working"
+            total, n = 0.0, 0
+            for log in [f"{w}-round.log"] + [f"{w}-{pn}-review.log" for pn in cfg.pool_projects]:
+                c, k = self.cost_today(cfg.status / log)
+                total, n = total + (c or 0), n + k
+            one["cost_today"], one["rounds_today"] = round(total, 2), n
+            workers.append(one)
+        waiting = [{"project": short(x.get("project")), "role": x.get("role"), "items": x.get("items")}
+                   for x in d.get("waiting") or [] if isinstance(x, dict)]
+        return {"at": d.get("at"), "workers": workers, "waiting": waiting,
+                "notes": [str(n) for n in d.get("notes") or []], "timer": self.timer("fleet-dispatch.timer")}
 
     def report(self, host):
         f = self.cfg.reports / host / "latest.txt"
@@ -661,6 +708,9 @@ class Collector:
                 "machine": self.machine(),
             }
             data["history"] = self.history(envs, previous, pool)
+        pool = self.pool()
+        if pool:
+            data["pool"] = pool
         for p in data["projects"]:
             if p["name"] in cfg.paused:
                 p["paused"] = True

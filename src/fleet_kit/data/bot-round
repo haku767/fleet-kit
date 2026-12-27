@@ -177,7 +177,8 @@ status_write() {
      --argjson signed_in "$signed_in" --arg log "$logfile" --argjson inbox "${inbox_n:-0}" \
      '{bot:$bot,kind:$kind,started:$started,ended:$ended,outcome:$outcome,what:$what,cost_usd:$cost,turns:$turns,signed_in:$signed_in,inbox:$inbox,log:$log}' \
      > "$status_dir/$name-round.json.tmp" 2>/dev/null && mv -f "$status_dir/$name-round.json.tmp" "$status_dir/$name-round.json" || true
-  [ "$outcome" = running ] || printf '%s %s %s %s %s\n' "$started" "$outcome" "$cost" "$turns" "$what" >> "$status_dir/$name-round.log" 2>/dev/null || true
+  # `status_write now`: what the round has started on, for the page, while it runs; the log gets its line at the end
+  [ "$outcome" = running ] || [ "${1:-}" = now ] || printf '%s %s %s %s %s\n' "$started" "$outcome" "$cost" "$turns" "$what" >> "$status_dir/$name-round.log" 2>/dev/null || true
 }
 status_write; trap status_write EXIT
 say "round as $name ($me) in $repo"
@@ -399,7 +400,7 @@ if [ -n "$fixn" ]; then
   size=$(gh issue view "$n" -R "$repo" --json labels --jq '[.labels[].name | select(startswith("size:"))][0] // ""')
   case $size in size:M|size:L) model=$model_m ;; *) model=$model_s ;; esac
   say "#$n: PR $pr $fixwhy, fix round $fixes, $size → $model"
-  outcome=fix what="#$n PR $pr fix round $fixes"
+  outcome=fix what="#$n PR $pr fix round $fixes"; status_write now
   cd "$work/$n"
   # the branch may have moved on GitHub (a reviewer merged main into it)
   git fetch -q origin "$branch" && git merge -q --ff-only FETCH_HEAD 2>/dev/null || true
@@ -540,7 +541,7 @@ if [ ! -d "$work/$n" ]; then
   else git worktree add -q -b "$branch" "$work/$n" "origin/$main"; fi
 fi
 say "#$n: attempt $attempts, $size → $model, branch $branch"
-outcome=build what="#$n attempt $attempts"
+outcome=build what="#$n attempt $attempts"; status_write now
 
 # 5. the round
 cd "$work/$n"; worktree_checks

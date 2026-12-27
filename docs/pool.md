@@ -124,5 +124,13 @@ request gets and when the owner is called stay with `bot-round` and `bot-review`
 - A round's state (attempts per issue, reviews per pull request) is the worker's own. The
   dispatcher keeps an issue with the worker that had it; when another worker takes over, it
   adopts the pull request from GitHub and starts its own count.
-- The page does not show the pool yet (`status/dispatch.json` and the workers' status files are
-  there for it).
+- The page's JSON carries the pool, the page itself does not draw it yet: `fleet.json` has
+  `pool` on a machine with workers, `{at, workers, waiting, notes, timer}`. A worker there is
+  `{name, state, assignment, round, cost_today, rounds_today}`: `assignment` is what the
+  dispatcher's last look gave it (`project`, `role`, `since`, for dev the `item`), `round` the
+  last round the worker ran or runs (`project`, `role`, `started`, `ended`, `outcome`, and from
+  the round's own status `what`, `cost_usd`, `turns`, `signed_in`), `state` is `free`,
+  `assigned` (the worker has not asked yet), `working` or `ended` (the dispatcher has not
+  looked since). A round writes `what` as soon as it knows its item ("#12 attempt 1",
+  "PR 13 review 1"), so a view can say who builds which issue and who reviews which pull
+  request while it happens.

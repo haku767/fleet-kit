@@ -388,6 +388,72 @@ class CollectTests(unittest.TestCase):
         self.assertEqual(c.review_state({"reviewDecision": "REVIEW_REQUIRED", "reviews": reviews}), "review_required")
         self.assertEqual(c.review_state({"reviewDecision": "", "author": {"login": "someone"}, "reviews": reviews[1:]}), "none")
 
+    def test_pool_block(self):
+        """Who holds what and how that round goes: the dispatcher's summary and the workers' own files."""
+        data, _ = self.collect()
+        self.assertNotIn("pool", data)   # a machine without workers
+        doc = tomllib.loads(FLEET.format(agents=self.agents) + '[apps]\ndev = "example-dev"\nreview = "example-review"\n')
+        doc["machines"]["box"]["workers"] = 3
+        doc["projects"]["notes"]["kind"] = "pool"
+        st = self.agents / "status"
+        (st / "dispatch.json").write_text(json.dumps({"at": "2026-01-31T12:00:00Z", "machine": "box", "workers": {
+            "worker-1": {"project": "notes", "role": "dev", "since": "2026-01-31T11:55:00Z", "item": ["build", 12]},
+            "worker-2": {"project": "notes", "role": "review", "since": "2026-01-31T12:00:00Z"}, "worker-3": None},
+            "waiting": [{"project": "notes", "role": "dev", "items": 2}], "notes": ["notes dev build 9: nothing new since the round that ended idle"]}))
+        (st / "worker-1-worker.json").write_text(json.dumps({"worker": "worker-1", "project": "notes", "role": "dev", "since": "2026-01-31T11:55:00Z",
+                                                             "started": "2026-01-31T11:56:00Z", "outcome": "running"}))
+        (st / "worker-1-round.json").write_text(json.dumps({"started": "2026-01-31T11:56:01Z", "outcome": "build", "what": "#12 attempt 1", "cost_usd": 0, "turns": 0, "signed_in": True}))
+        (st / "worker-1-round.log").write_text(f"{TODAY}T08:00:00Z built 1.25 40 #7\n")
+        (st / "worker-1-notes-review.log").write_text(f"{TODAY}T09:00:00Z reviewed 0.50 12 PR 8\n{YESTERDAY}T09:00:00Z reviewed 0.70 12 PR 6\n")
+        # worker-2 has not asked for its assignment yet: its files are of the review before
+        (st / "worker-2-worker.json").write_text(json.dumps({"worker": "worker-2", "project": "notes", "role": "review", "since": "2026-01-31T10:00:00Z",
+                                                             "started": "2026-01-31T10:01:00Z", "outcome": "reviewed", "ended": "2026-01-31T10:09:00Z", "rc": "0"}))
+        (st / "worker-2-notes-review.json").write_text(json.dumps({"started": "2026-01-31T10:01:02Z", "outcome": "reviewed", "what": "PR 8 review 1: APPROVE", "cost_usd": 0.5, "turns": 12}))
+        # worker-3's file names a project that is none of the pool's: not read as a path
+        (st / "worker-3-worker.json").write_text(json.dumps({"worker": "worker-3", "project": "../x", "role": "review", "since": "s", "started": "t"}))
+        self.cfg = collect.config(doc, machine="box", out=self.out, fleet_token="/x/fleet-token")
+        self.cfg.gh = "/x/gh"
+        self.run.timers["fleet-dispatch.timer"] = "active"
+        data, _ = self.collect()
+        pool = data["pool"]
+        self.assertEqual((pool["at"], pool["waiting"], len(pool["notes"]), pool["timer"]["active"]),
+                         ("2026-01-31T12:00:00Z", [{"project": "notes", "role": "dev", "items": 2}], 1, True))
+        w1, w2, w3 = pool["workers"]
+        self.assertEqual((w1["state"], w1["assignment"]["item"], w1["round"]["what"], w1["round"]["outcome"]), ("working", ["build", 12], "#12 attempt 1", "running"))
+        self.assertEqual((w1["cost_today"], w1["rounds_today"]), (1.75, 2))
+        self.assertEqual((w2["state"], w2["assignment"]["role"], w2["round"]["what"], w2["round"]["ended"]),
+                         ("assigned", "review", "PR 8 review 1: APPROVE", "2026-01-31T10:09:00Z"))
+        self.assertEqual((w3["state"], w3["assignment"], w3["round"], w3["rounds_today"]), ("free", None, None, 0))
+        # the round has ended, the dispatcher has not looked yet; and a round file older than the worker's start is not this round's
+        (st / "worker-1-worker.json").write_text(json.dumps({"worker": "worker-1", "project": "notes", "role": "dev", "since": "2026-01-31T11:55:00Z",
+                                                             "started": "2026-01-31T11:56:00Z", "outcome": "failed", "ended": "2026-01-31T11:57:00Z"}))
+        (st / "worker-1-round.json").write_text(json.dumps({"started": "2026-01-31T09:00:00Z", "outcome": "built", "what": "#7 attempt 1 → PR 8"}))
+        w1 = self.collect()[0]["pool"]["workers"][0]
+        self.assertEqual((w1["state"], w1["round"]["outcome"], "what" in w1["round"]), ("ended", "failed", False))
+        (st / "dispatch.json").unlink()   # no look yet: the workers are listed, free
+        pool = self.collect()[0]["pool"]
+        self.assertEqual(([w["state"] for w in pool["workers"]], pool["at"], pool["waiting"]), (["free"] * 3, None, []))
+
+    def test_round_scripts_say_what_they_work_on(self):
+        """`status_write now` puts the item into the status file while the round runs; the log gets one line, at the end."""
+        import shutil, subprocess
+        if not shutil.which("jq") or not shutil.which("bash"):
+            self.skipTest("needs bash and jq")
+        data_dir = pathlib.Path(collect.__file__).parent / "data"
+        for script, stem in (("bot-round", "w-round"), ("bot-review", "w-notes-review")):
+            text = (data_dir / script).read_text()
+            fn = text[text.index("status_write() {"):]
+            fn = fn[:fn.index("\n}\n") + 3]
+            d = self.root / script
+            d.mkdir()
+            sh = (f'status_dir={d} agents_dir={d} name=w for_project=notes logfile=/x started=2026-01-31T12:00:00Z cost=0 turns=0 signed_in=true\n{fn}'
+                  'outcome=running what=; status_write\noutcome=build what="#12 attempt 1"; status_write now\n'
+                  f'cp {d}/{stem}.json {d}/mid.json; test ! -e {d}/{stem}.log || exit 9\noutcome=built what="#12 attempt 1 → PR 13"; status_write\n')
+            subprocess.run(["bash", "-euc", sh], check=True)
+            self.assertEqual(json.loads((d / "mid.json").read_text())["what"], "#12 attempt 1")
+            self.assertEqual(json.loads((d / f"{stem}.json").read_text())["outcome"], "built")
+            self.assertEqual(len((d / f"{stem}.log").read_text().splitlines()), 1)
+
     def test_no_token_at_all(self):
         self.run.tokens = {}
         self.run.__call__  # noqa
