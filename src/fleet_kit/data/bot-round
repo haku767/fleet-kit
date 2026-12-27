@@ -131,6 +131,15 @@ export GH_TOKEN; GH_TOKEN=$(fleet-token)
 say() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
 state_get() { sed -n "s/^$2=//p" "$work/$1.state" 2>/dev/null | tail -1; }
 state_set() { printf '%s=%s\n' "$2" "$3" >> "$work/$1.state"; }
+# asking_review: the pages of a pull request's reviews (gh api --paginate --slurp) on stdin; prints
+# "<id> <commit>" of the latest review that still asks for changes, or an empty line. Each
+# reviewer's last word counts (APPROVED or CHANGES_REQUESTED; a comment changes nothing, a
+# dismissed review has another state), as GitHub's own reviewDecision counts it.
+asking_review() {
+  jq -r 'add // [] | [.[] | select(.state == "APPROVED" or .state == "CHANGES_REQUESTED")]
+         | group_by(.user.login) | map(last | select(.state == "CHANGES_REQUESTED"))
+         | sort_by(.id) | last | "\(.id // "") \(.commit_id // "")"' 2>/dev/null
+}
 
 if [ "${1:-}" = status ]; then
   for s in "$work"/*.state; do [ -f "$s" ] || continue
@@ -344,11 +353,15 @@ for s in "$work"/*.state; do [ -f "$s" ] || continue
     # new review on the fix round's own commit was skipped forever, 2026-10-11). A
     # review on an older head was answered by the push that made the head: the reviewer's turn
     # (fix round 2 on PR 86 answered a review of the previous head with nothing, 2026-10-16)
+    # The reviews themselves say it, not reviewDecision: GitHub fills that only where a ruleset
+    # requires a review, and in a repository without one a review asking for changes never got
+    # its fix round (the dispatcher, which reads the reviews, handed the round out, and it ended
+    # idle after 5 s, 2026-12-27)
     review= review_old=
-    if [ "$decision" = CHANGES_REQUESTED ]; then
-      set -- $(gh api "repos/$repo/pulls/$pr/reviews" --paginate --slurp 2>>"$logfile" |
-               jq -r 'add | [.[] | select(.state=="CHANGES_REQUESTED")] | last | "\(.id // "") \(.commit_id // "")"' 2>/dev/null || echo "")
+    if [ "$decision" != APPROVED ]; then
+      set -- $(gh api "repos/$repo/pulls/$pr/reviews" --paginate --slurp 2>>"$logfile" | asking_review || echo "")
       if [ -n "${1:-}" ]; then
+        [ "$decision" != NONE ] || decision="NONE, the reviews say CHANGES_REQUESTED"
         if [ "${2:-}" = "$head" ]; then review=$1; else review_old=$1; fi
       fi
     fi
