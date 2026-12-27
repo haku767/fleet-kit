@@ -777,5 +777,81 @@ state_set() {{ printf '%s=%s\\n' "$2" "$3" >> "$work/$1.state"; }}
         self.assertIn("pick=[4]", self.build("build 4", state=left))
 
 
+@unittest.skipUnless(shutil.which("jq"), "bot-round needs jq")
+class ReviewWithoutDecisionTests(unittest.TestCase):
+    """The tidy loop in a repository whose ruleset requires no review: GitHub's reviewDecision is
+    empty there, the reviews themselves say whether one asks for changes."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.t = pathlib.Path(self.tmp.name)
+        (self.t / "work").mkdir()
+        (self.t / "bin").mkdir()
+        text = rounds.data("bot-round")
+        fn = text[text.index("asking_review() {"):]
+        self.fn = fn[:fn.index("\n}\n") + 3]
+        self.part = text[text.index("# 1. tidy:"):text.index("# 1b. the fix round")]
+
+    def run_tidy(self, reviews, decision="NONE", state=""):
+        """`reviews`: (id, who, state, commit) in GitHub's order, as two pages."""
+        rows = [{"id": i, "user": {"login": who}, "state": st, "commit_id": c} for i, who, st, c in reviews]
+        (self.t / "reviews.json").write_text(json.dumps([rows[:1], rows[1:]]))
+        (self.t / "work/3.state").write_text("attempts=1\nbranch=worker-1/issue-3\npr=10\n" + state)
+        gh = self.t / "bin/gh"
+        gh.write_text(f"""#!/bin/sh
+case "$1 $2 $*" in
+"pr view "*headRefOid*) echo "h2 {decision} MERGEABLE" ;;
+"pr view "*) echo OPEN ;;
+"api repos/o/r/commits/"*) echo OK ;;
+"api repos/o/r/pulls/10/reviews "*) cat {self.t}/reviews.json ;;
+*) exit 1 ;;
+esac
+""")
+        gh.chmod(0o755)
+        head = f"""set -eu
+PATH={self.t}/bin:$PATH work={self.t}/work repo=o/r logfile={self.t}/log log={self.t} main=main only=fix only_n=10
+name=worker-1 outcome=running what=
+say() {{ echo "$*"; }}
+state_get() {{ sed -n "s/^$2=//p" "$work/$1.state" 2>/dev/null | tail -1; }}
+state_set() {{ printf '%s=%s\\n' "$2" "$3" >> "$work/$1.state"; }}
+{self.fn}"""
+        r = subprocess.run(["sh", "-c", head + self.part + 'echo "fixn=[$fixn] fixreview=[$fixreview] why=[${fixwhy:-}]"'],
+                           capture_output=True, text=True, cwd=self.t)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_a_review_asking_for_changes_gets_its_fix_round_without_a_decision(self):
+        out = self.run_tidy([(7, "example-fleet-review[bot]", "CHANGES_REQUESTED", "h2")])
+        self.assertIn("fixn=[3] fixreview=[7] why=[has a review asking for changes]", out)
+        self.assertIn("the reviews say CHANGES_REQUESTED", out)
+        # with the decision GitHub gives where a ruleset requires the review: the same round
+        out = self.run_tidy([(7, "example-fleet-review[bot]", "CHANGES_REQUESTED", "h2")], decision="CHANGES_REQUESTED")
+        self.assertIn("fixn=[3] fixreview=[7]", out)
+
+    def test_answered_once_and_only_on_this_head(self):
+        asked = [(7, "example-fleet-review[bot]", "CHANGES_REQUESTED", "h2")]
+        self.assertIn("fixn=[] ", self.run_tidy(asked, state="fixed_review=7\n"))
+        out = self.run_tidy([(7, "example-fleet-review[bot]", "CHANGES_REQUESTED", "h1")])   # the push that made h2 answered it
+        self.assertIn("fixn=[] ", out)
+        self.assertIn("7 on an older head", out)
+
+    def test_each_reviewers_last_word(self):
+        bot, owner = "example-fleet-review[bot]", "owner"
+        # approved after asking, and a comment after that: nothing to fix
+        self.assertIn("fixn=[] ", self.run_tidy([(7, bot, "CHANGES_REQUESTED", "h2"), (8, bot, "APPROVED", "h2"), (9, bot, "COMMENTED", "h2")]))
+        # a comment after asking changes nothing; a dismissed review asks for nothing
+        self.assertIn("fixreview=[7]", self.run_tidy([(7, bot, "CHANGES_REQUESTED", "h2"), (8, bot, "COMMENTED", "h2")]))
+        self.assertIn("fixn=[] ", self.run_tidy([(7, bot, "DISMISSED", "h2")]))
+        # one reviewer approved, another still asks; the later of two that ask
+        self.assertIn("fixreview=[7]", self.run_tidy([(7, owner, "CHANGES_REQUESTED", "h2"), (8, bot, "APPROVED", "h2")]))
+        self.assertIn("fixreview=[9]", self.run_tidy([(7, bot, "CHANGES_REQUESTED", "h2"), (9, owner, "CHANGES_REQUESTED", "h2"), (8, bot, "COMMENTED", "h2")]))
+        self.assertIn("fixn=[] ", self.run_tidy([]))
+
+    def test_an_approved_pull_request_is_not_asked_about(self):
+        out = self.run_tidy([(7, "example-fleet-review[bot]", "CHANGES_REQUESTED", "h2")], decision="APPROVED")
+        self.assertIn("fixn=[] ", out)
+
+
 if __name__ == "__main__":
     unittest.main()
