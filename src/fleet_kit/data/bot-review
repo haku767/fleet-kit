@@ -129,7 +129,8 @@ status_write() {
      --argjson signed_in "$signed_in" --arg log "$logfile" --argjson inbox "${inbox_n:-0}" \
      '{bot:$bot,kind:$kind,started:$started,ended:$ended,outcome:$outcome,what:$what,cost_usd:$cost,turns:$turns,signed_in:$signed_in,inbox:$inbox,log:$log}' \
      > "$status_dir/$name${for_project:+-$for_project}-review.json.tmp" 2>/dev/null && mv -f "$status_dir/$name${for_project:+-$for_project}-review.json.tmp" "$status_dir/$name${for_project:+-$for_project}-review.json" || true
-  [ "$outcome" = running ] || printf '%s %s %s %s %s\n' "$started" "$outcome" "$cost" "$turns" "$what" >> "$status_dir/$name${for_project:+-$for_project}-review.log" 2>/dev/null || true
+  # `status_write now`: what the round has started on, for the page, while it runs; the log gets its line at the end
+  [ "$outcome" = running ] || [ "${1:-}" = now ] || printf '%s %s %s %s %s\n' "$started" "$outcome" "$cost" "$turns" "$what" >> "$status_dir/$name${for_project:+-$for_project}-review.log" 2>/dev/null || true
 }
 status_write; trap status_write EXIT
 say "review round as $name ($me) in $repo"
@@ -237,7 +238,7 @@ case $size in size:M|size:L) model=$model_m ;; *) model=$model_s ;; esac
 say "PR $pr for #$issue: head $head, checks $checks, review $k of $max, ${size:-no size} → $model"
 ci_note=
 [ "$ci" = yes ] || ci_note=" This repository has no CI, so there are no check runs: the dev bot runs the checks itself ($ci_checks) and names the run and its result in the pull request body; that named clean run counts as green checks, a pull request that names none gets REQUEST_CHANGES asking for it."
-outcome=review what="PR $pr review $k"
+outcome=review what="PR $pr review $k"; status_write now
 state_set $pr reviews $k
 # a detached checkout of the head, gone again after the review
 git -C "$src" fetch -q origin "pull/$pr/head" 2>>"$logfile" || true
