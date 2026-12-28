@@ -213,11 +213,15 @@ def check_scripts(host, m):
 
 
 def check_claude(host, home, where):
-    p = host.path(home) / ".local" / "bin" / "claude"
+    """claude where a round's PATH finds it: the account's own, or the system's."""
+    places = [host.path(home) / ".local" / "bin" / "claude"] + [
+        host.path(d) / "claude" for d in ("/usr/local/bin", "/run/current-system/sw/bin", "/usr/bin")]
     try:
-        if p.exists():
+        if places[0].exists():
             return Finding("ok", where, "claude is installed for the account")
-        return Finding("fail", where, f"{home}/.local/bin/claude is missing: the unit's condition fails, no round runs")
+        if any(p.exists() for p in places[1:]):
+            return Finding("ok", where, "claude is installed on the system")
+        return Finding("fail", where, f"claude is neither in {home}/.local/bin nor on the system: every round ends no-claude")
     except PermissionError:
         return Finding("skip", where, "claude: the home is not readable (run as root)")
 

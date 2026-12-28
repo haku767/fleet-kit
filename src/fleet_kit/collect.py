@@ -53,7 +53,7 @@ FACTS_MAX = 64 * 1024   # a guard's facts.json larger than this is left out (it 
 TOTALS_MIN = 60    # the all-time counts (search API) are asked again after this many minutes at the latest
 WORKERS = 4        # gh processes at a time (GitHub's secondary limits frown on many more)
 DONE = {"built", "fix-pushed", "reviewed"}   # a round that produced something (the page's green outcomes)
-BAD = {"stuck", "fix-stuck", "offline", "no-review", "unposted", "not-signed-in"}
+BAD = {"stuck", "fix-stuck", "offline", "no-review", "unposted", "not-signed-in", "no-claude"}
 LABEL_ROLES = {"ready": "ready", "next": "next", "decide": "needs-haku", "live": "live"}   # [page.labels] overrides
 FLEET_TOKEN = "/usr/local/bin/fleet-token"
 

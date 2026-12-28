@@ -1,7 +1,6 @@
 [Unit]
 Description=the pool's worker %i: the round of its assignment, if it has one (fleet-kit)
 Documentation=https://github.com/haku767/fleet-kit
-ConditionPathExists={home_root}/%i/.local/bin/claude
 Wants=network-online.target
 After=network-online.target
 

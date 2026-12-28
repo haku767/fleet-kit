@@ -231,6 +231,8 @@ class MachineTests(unittest.TestCase):
         self.assertEqual(where(w.run(), "token:myapp-plan")[0].level, "fail")
         os.remove(w.p("/srv/myapp-plan/.local/bin/claude"))
         self.assertEqual(where(w.run(), "claude:myapp-plan")[0].level, "fail")
+        w.mk("/run/current-system/sw/bin/claude", "#!/bin/sh\n", 0o755)   # the system's counts too
+        self.assertEqual(where(w.run(), "claude:myapp-plan")[0].level, "ok")
         shutil.rmtree(w.p("/data/myapp-dev"))
         self.assertEqual(where(w.run(), "scratch:myapp-dev")[0].level, "fail")
 

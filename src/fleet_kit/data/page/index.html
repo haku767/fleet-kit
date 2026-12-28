@@ -135,7 +135,7 @@ const when = iso => { if (!iso) return "–"; const d = new Date(iso); if (isNaN
 const gh = (repo, kind, n) => `https://github.com/${repo}/${kind}/${n}`;
 const checksCls = c => ({green:"green", red:"red", pending:"amber"})[c] || "";
 const reviewCls = r => ({approved:"green", changes_requested:"red", review_required:"amber"})[r] || "";
-const BAD = new Set(["stuck", "fix-stuck", "offline", "no-review", "unposted", "not-signed-in"]);
+const BAD = new Set(["stuck", "fix-stuck", "offline", "no-review", "unposted", "not-signed-in", "no-claude"]);
 const WORKING = ["running", "build", "fix", "review", "retry"];
 const DONE = ["built", "fix-pushed", "reviewed"];
 const outcomeCls = o => BAD.has(o) ? "red" : DONE.includes(o) ? "green" : WORKING.includes(o) ? "blue" : "";

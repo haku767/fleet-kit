@@ -52,7 +52,7 @@ from pathlib import Path
 API = "https://api.github.com/graphql"
 SINCE = "%Y-%m-%dT%H:%M:%SZ"
 ROLES = ("review", "dev")                                 # the order work is handed out in
-AGAIN = {None, "offline", "retry", "not-signed-in", "unposted", "stale", "failed"}   # outcomes after which unchanged work is tried again
+AGAIN = {None, "offline", "retry", "not-signed-in", "no-claude", "unposted", "stale", "failed"}   # outcomes after which unchanged work is tried again
 READY, LIVE, DECIDE = "ready", "live", "needs-haku"       # the labels bot-round goes by
 NEXT = "next"                                             # among the issues to build, these first (as bot-round orders them)
 KINDS = ("fix", "build")                                  # a dev assignment's item, in the order a project's items are handed out
