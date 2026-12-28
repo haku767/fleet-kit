@@ -54,7 +54,7 @@ class RoundsTests(unittest.TestCase):
             self.assertTrue(p.is_file(), s)
             self.assertEqual(p.stat().st_mode & 0o777, 0o755)
         unit = (self.root / "etc/systemd/system/bot-round@.service").read_text()
-        self.assertIn("ConditionPathExists=/srv/%i/.local/bin/claude", unit)
+        self.assertNotIn("ConditionPathExists", unit)   # a round without claude ends no-claude, in its status
         self.assertNotIn("{home_root}", unit)
         self.assertEqual((self.root / "etc/systemd/system/bot-round@.timer").stat().st_mode & 0o777, 0o644)
         self.assertTrue((self.root / "srv/agents/status").is_dir())

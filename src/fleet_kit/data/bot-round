@@ -190,6 +190,9 @@ status_write() {
   [ "$outcome" = running ] || [ "${1:-}" = now ] || printf '%s %s %s %s %s\n' "$started" "$outcome" "$cost" "$turns" "$what" >> "$status_dir/$name-round.log" 2>/dev/null || true
 }
 status_write; trap status_write EXIT
+# no unit condition guards this: a round without claude says so in its status instead of being
+# skipped by systemd without a trace (an account whose claude comes from the system has none in ~/.local/bin)
+command -v claude >/dev/null 2>&1 || { say "claude is not on the PATH ($PATH), nothing done this round"; outcome=no-claude what="claude is not on the PATH"; exit 0; }
 say "round as $name ($me) in $repo"
 # a worker of the pool makes its clone itself, the first time it gets the project
 if [ -n "$for_project" ] && [ ! -d "$dir/.git" ]; then
