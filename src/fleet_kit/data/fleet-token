@@ -23,9 +23,11 @@ not serve this account, the keys of the account's own App are used, per bot acco
                                   no work (or there is no service)
   fleet-token setup [--app NAME]  git and gh use the App: credential helper, the App as commit author,
                                   ~/.local/bin/gh that runs gh with the token (a guard: --app dev)
+                                  FLEET_TOKEN_APP=default gh ... runs one call with the account's own
+                                  token instead, FLEET_TOKEN_APP=<name> with that App's
   fleet-token git-credential get  git's credential helper (set up by "setup")
 """
-import base64, calendar, json, os, shutil, socket, subprocess, sys, time, urllib.error, urllib.request
+import base64, calendar, json, os, socket, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
 
 CONF = Path.home() / ".config/fleet"
@@ -152,6 +154,35 @@ def token(app=None, scope=None):
     return t["token"]
 
 
+def gh_wrapper(flag="", fleet_token="/usr/local/bin/fleet-token"):
+    """The text of ~/.local/bin/gh. It asks for a token at every call (a token lasts an hour, a
+    round longer, so a GH_TOKEN of the caller's is not kept), and FLEET_TOKEN_APP chooses whose:
+    unset, the App of the setup; `default` or empty, the account's own token; a name, that App.
+    The real gh is the first on the PATH outside the wrapper's directory, looked up at every
+    call: a path written down at setup time went stale when the system moved gh."""
+    return f"""#!/bin/sh
+# gh as this bot's GitHub App (fleet-token setup). FLEET_TOKEN_APP=default gh ... uses the
+# account's own token instead, FLEET_TOKEN_APP=<name> that App's.
+case ${{FLEET_TOKEN_APP-unset}} in
+unset) GH_TOKEN=$({fleet_token}{flag}) ;;
+""|default) GH_TOKEN=$({fleet_token}) ;;
+*) GH_TOKEN=$({fleet_token} --app "$FLEET_TOKEN_APP") ;;
+esac || exit 1
+export GH_TOKEN
+# builtins only from here on: a PATH without dirname must not make the wrapper find itself
+case $0 in */*) here=${{0%/*}} ;; *) here=. ;; esac
+here=$(cd "$here" && pwd -P) && [ -n "$here" ] || {{ echo "gh: cannot tell where $0 lives" >&2; exit 1; }}
+set -f; IFS=:
+for d in $PATH; do
+  [ -n "$d" ] && [ -f "$d/gh" ] && [ -x "$d/gh" ] || continue
+  [ "$(cd "$d" && pwd -P)" != "$here" ] || continue
+  exec "$d/gh" "$@"
+done
+echo "gh: no gh on the PATH outside $here" >&2
+exit 127
+"""
+
+
 def setup(app=None):
     """git and gh as this account's App: with the service, `setup --app dev` makes a guard write
     as the dev App (its pushes and pull requests) while the bare `fleet-token` keeps the review
@@ -173,14 +204,9 @@ def setup(app=None):
     git("--add", "credential.https://github.com.helper", f"!/usr/local/bin/fleet-token git-credential{flag}")
     gh = Path.home() / ".local/bin/gh"
     gh.parent.mkdir(parents=True, exist_ok=True)
-    # the real gh: the first on PATH outside ~/.local/bin (/usr/bin/gh on Arch,
-    # /run/current-system/sw/bin/gh on NixOS, where /usr/bin/gh does not exist)
-    real = next((w for d in os.get_exec_path() if Path(d) != gh.parent
-                 for w in [shutil.which("gh", path=d)] if w), "/usr/bin/gh")
-    gh.write_text('#!/bin/sh\n# gh as this bot\'s GitHub App (fleet-token setup)\n'
-                  f'GH_TOKEN=$(/usr/local/bin/fleet-token{flag}) || exit 1\nexport GH_TOKEN\nexec {real} "$@"\n')
+    gh.write_text(gh_wrapper(flag))
     gh.chmod(0o755)
-    print(f"git and gh act as {slug}[bot] now. ~/.local/bin must come before /usr/bin in PATH.")
+    print(f"git and gh act as {slug}[bot] now. ~/.local/bin must come before the real gh in PATH.")
 
 
 def main():
