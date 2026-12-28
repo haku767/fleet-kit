@@ -1,0 +1,43 @@
+# The check every pull request and every push to main has to pass: tests/check.sh (the tests on
+# the oldest supported Python and the newest, shellcheck at the level of errors).
+#
+# This file is the source; the workflow that runs is its copy, .github/workflows/ci.yml, and
+# tests/check.sh fails when the two differ. The copy is made by a person: a GitHub App needs the
+# permission `workflows` to write under .github/workflows, and the fleet's Apps do not hold it,
+# so no bot can change what checks its own pull requests.
+#
+# It reads the repository and nothing else: no secrets, a read-only token that is not kept in
+# the checkout, actions pinned to a commit.
+name: check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.x"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: shellcheck
+        run: command -v shellcheck || { sudo apt-get update -q && sudo apt-get install -y -q shellcheck; }
+      - name: tests/check.sh
+        run: CHECK_STRICT=1 sh tests/check.sh

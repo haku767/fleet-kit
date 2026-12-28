@@ -78,7 +78,7 @@ Python 3.11 or newer, standard library only. To try it without installing:
 
     PYTHONPATH=src python3 -m fleet_kit check examples/minimal.toml
 
-or `pip install -e .` for the `fleet` command. Tests: `python3 -m unittest discover tests`.
+or `pip install -e .` for the `fleet` command. Tests: `python3 -m unittest discover tests`; `sh tests/check.sh` runs them and shellcheck over the installed shell scripts, which is what the CI runs on every pull request (`docs/ci-workflow.yml`, copied by hand to `.github/workflows/ci.yml`).
 
 ## Layout
 
